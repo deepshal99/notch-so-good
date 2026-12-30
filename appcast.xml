@@ -5,14 +5,14 @@
         <link>https://github.com/deepshal99/notch-so-good</link>
         <language>en</language>
         <item>
-            <title>Version 4.11.1</title>
-            <pubDate>Sat, 24 Oct 2026 19:44:16 +0000</pubDate>
-            <sparkle:version>34</sparkle:version>
-            <sparkle:shortVersionString>4.11.1</sparkle:shortVersionString>
-            <description><![CDATA[<h2>Notch So Good 4.11.1</h2><ul><li>Helpers no longer cry &quot;Finished&quot;: when Claude Code hands a job to Codex or Gemini in the background, you hear about it once, when Claude itself is done</li><li>A finished card reads as plain words: links, bold and file paths in an agent&#x27;s last message no longer show their markdown</li></ul>
+            <title>Version 4.12.0</title>
+            <pubDate>Wed, 30 Dec 2026 18:45:46 +0000</pubDate>
+            <sparkle:version>35</sparkle:version>
+            <sparkle:shortVersionString>4.12.0</sparkle:shortVersionString>
+            <description><![CDATA[<h2>Notch So Good 4.12.0</h2><ul><li>Approvals reach you in full-screen apps: the card now opens over whatever is in front, instead of waiting on your desktop</li><li>Cards say what the agent wants in plain words (&quot;Claude wants to edit store.ts&quot;), show commands in code type, and keep one clear pair of buttons</li><li>Deny with a note: tell the agent what to do instead, right on the card. Plans can go back with changes too</li><li>Claude Code&#x27;s approvals wait up to an hour in the notch (2.1.287 or later). If one runs out, the session says where the question went and nudges you once</li><li>Hard-to-undo commands and files being replaced are marked, and ask for a second press</li><li>Peek nods when you allow and shakes its head when you deny, with a small receipt of what you just answered</li><li>Hold ⌃⌥ to see every shortcut on the card</li><li>A finished session you haven&#x27;t looked at stays marked until you do, and cards stay quiet for the session you&#x27;re already watching</li><li>Simpler menu and Settings: fewer rows, plainer words, and a switch for each agent</li><li>Quiet for an hour, from the menu</li><li>Peek is rounder and livelier: a better body, softer light and smoother moves between moods</li><li>Safer setup: hook installs never touch your own hooks, back up before changing anything, and explain what&#x27;s missing if your Mac has no Python</li><li>&quot;Auto-accept&quot; on a plan starts only with an ordinary file inside that project, never with git, agent or .env files</li></ul>
             <p><b>Install this one by hand</b>: run <code>brew upgrade notch-so-good</code>, or download it from the release page.
-            From 4.11.1 on, updates install themselves.</p>]]></description>
-            <link>https://github.com/deepshal99/notch-so-good/releases/tag/v4.11.1</link>
+            From 4.12.0 on, updates install themselves.</p>]]></description>
+            <link>https://github.com/deepshal99/notch-so-good/releases/tag/v4.12.0</link>
             <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
         </item>
     </channel>

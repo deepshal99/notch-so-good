@@ -1,6 +1,6 @@
 cask "notch-so-good" do
-  version "4.11.1"
-  sha256 "8a4cae240b550ff895c6ab3ef6da1c9a4305f3019a25a7a56f14428be80dd3e2"
+  version "4.12.0"
+  sha256 "549eda988201ae8d86b389f12db8c7e931473f57eff68c13d854f781361be5d8"
 
   url "https://github.com/deepshal99/notch-so-good/releases/download/v#{version}/NotchSoGood-#{version}.zip"
   name "Notch So Good"
