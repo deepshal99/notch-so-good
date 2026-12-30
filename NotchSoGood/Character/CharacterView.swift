@@ -78,16 +78,20 @@ struct CharacterView: NSViewRepresentable {
     /// whenever something happens, which wakes it and puts off the next trick.
     var lively = false
     var activity = 0
-    /// A trick to do once, as soon as it's on screen.
+    /// A trick to do once. Set when the view appears, it plays a beat after it lands; changed
+    /// on a view that is already showing (to a different trick, or with a new `celebrateID`
+    /// to play the same one again), it plays at once.
     var celebrate: PeekTrick? = nil
+    var celebrateID = 0
 
     @ObservedObject private var settings = CharacterSettings.shared
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     init(state: CharacterState, framing: CharacterFraming, gaze: SIMD2<Float>? = nil,
          kind: CharacterKind? = nil, finish: CharacterFinish? = nil, tone: CharacterTone? = nil, framesPerSecond: Int = 60,
-         lively: Bool = false, activity: Int = 0, celebrate: PeekTrick? = nil) {
+         lively: Bool = false, activity: Int = 0, celebrate: PeekTrick? = nil, celebrateID: Int = 0) {
         self.celebrate = celebrate
+        self.celebrateID = celebrateID
         self.lively = lively
         self.activity = activity
         self.state = state
@@ -99,9 +103,19 @@ struct CharacterView: NSViewRepresentable {
         self.framesPerSecond = framesPerSecond
     }
 
+    /// The last trick asked for, so a change on a live view can be told from a redraw.
+    final class Coordinator {
+        var celebrated: PeekTrick?
+        var celebratedID = 0
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
     func makeNSView(context: Context) -> CharacterMTKView {
         let view = CharacterMTKView(kind: kind ?? settings.kind, state: state)
         apply(to: view)
+        context.coordinator.celebrated = celebrate
+        context.coordinator.celebratedID = celebrateID
         if let celebrate {
             // A beat after it lands, so the card's arrival and the trick don't blur.
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { view.perform(celebrate) }
@@ -111,6 +125,12 @@ struct CharacterView: NSViewRepresentable {
 
     func updateNSView(_ view: CharacterMTKView, context: Context) {
         apply(to: view)
+        let seen = context.coordinator
+        guard celebrate != seen.celebrated || celebrateID != seen.celebratedID else { return }
+        seen.celebrated = celebrate
+        seen.celebratedID = celebrateID
+        // Already on screen: no beat to wait for. After `apply`, so it plays over the new state.
+        if let celebrate { view.perform(celebrate) }
     }
 
     private func apply(to view: CharacterMTKView) {

@@ -1,0 +1,163 @@
+<!doctype html>
+<!-- made by site/dev/pages.py: edit that, not this -->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Changelog · Notch So Good</title>
+  <meta name="description" content="What changed in every version of Notch So Good, newest first.">
+  <link rel="canonical" href="https://notchsogood.com/changelog">
+  <meta property="og:title" content="Changelog · Notch So Good">
+  <meta property="og:description" content="What changed in every version of Notch So Good, newest first.">
+  <meta property="og:image" content="https://notchsogood.com/og.png">
+  <meta property="og:url" content="https://notchsogood.com/changelog">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="theme-color" content="#FFFFFF">
+  <link rel="icon" href="/favicon.ico?v=2" sizes="any">
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=2">
+  <link rel="stylesheet" href="/styles.css">
+  <link rel="stylesheet" href="/page.css">
+</head>
+<body>
+  <div class="world" id="world" aria-hidden="true"><i></i><i></i></div>
+  <div class="bezel" aria-hidden="true"><i class="tl"></i><i class="tr"></i></div>
+  <div class="veil"></div>
+  <div class="stage" aria-hidden="true"><canvas id="pagePeek"></canvas><div id="island"></div></div>
+  <header class="bar">
+    <a class="brand" href="/"><svg class="mark" viewBox="0 0 32 32" aria-hidden="true"><rect x="3" y="5" width="26" height="23" rx="9"/><rect x="10.5" y="11.5" width="3.4" height="9" rx="1.7" fill="#fff"/><rect x="18.1" y="11.5" width="3.4" height="9" rx="1.7" fill="#fff"/></svg>Notch So Good</a>
+    <nav><a class="btn dark sm" href="https://github.com/deepshal99/notch-so-good/releases/latest">Download</a></nav>
+  </header>
+  <main class="page">
+    <h1>Changelog</h1>
+    <p class="lede">The app updates itself, so you probably have the newest already.</p>
+    <section>
+      <h2 id="4.11.1"><a href="#4.11.1">4.11.1</a></h2>
+      <time datetime="2026-10-25">25 October 2026</time>
+      <ul>
+        <li>Helpers no longer cry “Finished”: when Claude Code hands a job to Codex or Gemini in the background, you hear about it once, when Claude itself is done</li>
+        <li>A finished card reads as plain words: links, bold and file paths in an agent’s last message no longer show their markdown</li>
+      </ul>
+    </section>
+    <section>
+      <h2 id="4.11.0"><a href="#4.11.0">4.11.0</a></h2>
+      <time datetime="2026-10-24">24 October 2026</time>
+      <ul>
+        <li>When several sessions need you, the cards stack: the next one peeks out under the card on screen, with who it is and how long it’s waited. Click it to bring it forward, or press ⌃⌥N</li>
+        <li>Every session wears its agent’s own mark: Claude Code’s ✻, Codex’s &gt;_, Gemini’s ✦, moving while the agent works. The colour dots are gone, so Peek is the only colour in the notch</li>
+        <li>Sessions in the same repo group together, Conductor workspaces and worktrees included, and the group says how many need you</li>
+        <li>One type scale across the notch, the menu and Settings: a touch larger, and easier to read at a glance</li>
+      </ul>
+    </section>
+    <section>
+      <h2 id="4.10.0"><a href="#4.10.0">4.10.0</a></h2>
+      <time datetime="2026-10-20">20 October 2026</time>
+      <ul>
+        <li>Peek comes in colours: pick a finish, then a colour, in Settings → Character</li>
+        <li>New Balloon finish: satin bubble letters in hot pink, sky, lemon and lilac</li>
+        <li>Gummy looks like real jelly now, in cherry, lime, tangerine and a new grape</li>
+        <li>Obsidian in black, midnight, plum and forest, Porcelain in white, sage, blush and sky, and Gold in gold, rose and white gold, with a warmer, cleaner shine</li>
+        <li>Chrome, Holo and Frosted are retired: if you used one, Peek switches to Neon</li>
+      </ul>
+    </section>
+    <section>
+      <h2 id="4.9.2"><a href="#4.9.2">4.9.2</a></h2>
+      <time datetime="2026-10-19">19 October 2026</time>
+      <ul>
+        <li>Cards open out of the pill and fold back into it, with Peek staying on screen the whole way</li>
+        <li>The pill grows out of the notch when a session starts and tucks back in when the last one ends</li>
+        <li>Smoother edges on Peek: no more jagged rim light</li>
+        <li>Chrome looks like real chrome now: a bright mirror face, a crisp horizon, the state colour as a reflection</li>
+      </ul>
+    </section>
+    <section>
+      <h2 id="4.9.1"><a href="#4.9.1">4.9.1</a></h2>
+      <time datetime="2026-10-17">17 October 2026</time>
+      <ul>
+        <li>Peek no longer gets clipped at the bottom while swinging for you in the notch</li>
+      </ul>
+    </section>
+    <section>
+      <h2 id="4.9.0"><a href="#4.9.0">4.9.0</a></h2>
+      <time datetime="2026-10-17">17 October 2026</time>
+      <ul>
+        <li>A 30-second practice run on first launch: allow one, answer one, reply to one (Settings → General to replay)</li>
+        <li>Context meter: sessions past half full show how full, and one heads-up before a known window fills</li>
+        <li>Ghostty: jump straight to the session’s terminal (Ghostty 1.3+)</li>
+        <li>Cleaner cards: less text, no “just now”</li>
+      </ul>
+    </section>
+    <section>
+      <h2 id="4.8.1"><a href="#4.8.1">4.8.1</a></h2>
+      <time datetime="2026-10-17">17 October 2026</time>
+      <ul>
+        <li>Fixed: <code>claude -p</code> scripts no longer wait for a reply from the notch</li>
+        <li>Reply from the notch only where it can reach the session (each app’s own Claude Code version is checked)</li>
+        <li>Cards answered in Conductor, VS Code or Claude’s desktop app now close in the notch too</li>
+        <li>Hooks put themselves back if Claude Code or another tool removes them</li>
+      </ul>
+    </section>
+    <section>
+      <h2 id="4.8.0"><a href="#4.8.0">4.8.0</a></h2>
+      <time datetime="2026-10-17">17 October 2026</time>
+      <ul>
+        <li>Reply from the notch: when Claude finishes, type your next message on the card and it carries on (Claude Code 2.1.287+)</li>
+        <li>Allow for this session: one click or ⌃⌥S allows the same thing until the session ends, nothing saved</li>
+        <li>Keyboard first: ⌃⌥1–6 picks an option, ⌃⌥R replies, ⌃⌥N shows the next waiting card, ⌃⌥O opens the terminal</li>
+        <li>Plan progress: sessions show “Step 2 of 5” while they work through a plan</li>
+        <li>Agent radar: a heads-up when two sessions edit the same file</li>
+        <li>Cleaner cards: Peek carries the status, so the extra dot beside the title is gone</li>
+      </ul>
+    </section>
+    <section>
+      <h2 id="4.7.3"><a href="#4.7.3">4.7.3</a></h2>
+      <time datetime="2026-10-17">17 October 2026</time>
+      <ul>
+        <li>“Answer in terminal” no longer leaves the next waiting card stuck</li>
+        <li>Approvals stay on for Claude Code installed with nvm, volta or bun</li>
+        <li>“Only when blocked” sound is remembered after a restart</li>
+        <li>Clicking an option after typing sends just that option</li>
+        <li>A signed-out Claude account clears its old usage numbers</li>
+        <li>Long questions keep their answers</li>
+      </ul>
+    </section>
+    <section>
+      <h2 id="4.7.2"><a href="#4.7.2">4.7.2</a></h2>
+      <time datetime="2026-10-17">17 October 2026</time>
+      <ul>
+        <li>Answer Conductor’s questions from the notch (and any app that brings its own question tool): tap an option and Claude gets your answer</li>
+        <li>Type your own answer: every question card has a “Something else…” field</li>
+        <li>Peek no longer gets cut off at the bottom of a card when it reaches down for you</li>
+      </ul>
+    </section>
+    <section>
+      <h2 id="4.7.1"><a href="#4.7.1">4.7.1</a></h2>
+      <time datetime="2026-10-15">15 October 2026</time>
+      <ul>
+        <li>Fixes the anonymous counts never being sent (the analytics library only sends while an app is “active”, which a menu bar app rarely is)</li>
+        <li>The pill stays visible over the full-screen app your agents run in</li>
+      </ul>
+    </section>
+    <section>
+      <h2 id="4.7.0"><a href="#4.7.0">4.7.0</a></h2>
+      <time datetime="2026-10-15">15 October 2026</time>
+      <ul>
+        <li>Answer from the notch: approvals now come from Claude Code’s and Codex’s own permission hooks, so a card appears exactly when the agent would ask; questions and plans can be answered there too</li>
+        <li>See what you approve: the full command, file edits as a diff, and Always allow saves Claude’s own suggested rule for this project</li>
+        <li>Updates itself from now on: new versions download quietly and wait for a restart</li>
+        <li>Finished cards show files edited and test results; jump to the exact tab and tmux pane</li>
+        <li>Usage that’s out of date says so, and “usage is back” when a window resets</li>
+        <li>Quieter: only blockers over full-screen apps, sound for blockers only, optional hiding from screen sharing</li>
+        <li>Gemini CLI (beta), Conductor questions shown in the notch, and a health check in Settings</li>
+        <li>Peek has a new icon, tricks between tasks, and dozes when things go quiet</li>
+      </ul>
+    </section>
+    <section><p>Older versions are on <a href="https://github.com/deepshal99/notch-so-good/releases">GitHub</a>.</p></section>
+
+    <footer class="foot">
+      <span class="left"><svg class="mark" viewBox="0 0 32 32" aria-hidden="true"><rect x="3" y="5" width="26" height="23" rx="9"/><rect x="10.5" y="11.5" width="3.4" height="9" rx="1.7" fill="#fff"/><rect x="18.1" y="11.5" width="3.4" height="9" rx="1.7" fill="#fff"/></svg><span>Made by <a href="https://github.com/deepshal99">deepshal99</a>. MIT licensed.</span></span>
+      <nav><a href="/">Home</a><a href="/changelog">Changelog</a><a href="/privacy">Privacy</a><a href="https://github.com/deepshal99/notch-so-good">GitHub</a></nav>
+    </footer>
+  </main>
+  <script type="module" src="/page.js"></script>
+</body>
+</html>

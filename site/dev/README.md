@@ -40,6 +40,7 @@ Node 20 or newer. Run them from the repo root.
 | --- | --- |
 | `deploy.sh` | The manual fallback: deploys this folder straight to production, built on Vercel exactly like a push. `DRY=1` builds `site/dist/` locally instead. |
 | `assets.mjs` | Re-renders the share images (`og-white.html`, four Gummy colours) and the icons (`fav.html` + `icons.py`) with the live Peek. |
+| `pages.py [version]` | Writes `changelog.html` (from `release-notes/`), `privacy.html` and `sitemap.xml`. `release.sh` runs it. |
 | `sounds.html` | Plays every sound in `sound.js`. |
 | `limits.html`, `og-white.html`, `fav.html` | Option boards and renderers kept from design reviews. |
 | `tour.mjs <out> [w h]` | Plays through the whole page and screenshots each beat. |

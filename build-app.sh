@@ -38,7 +38,7 @@ cp "$BUILD_DIR/$APP_NAME" "$MACOS/$APP_NAME"
 cp "NotchSoGood/Info.plist" "$CONTENTS/Info.plist"
 
 # Copy hook installers and the shared Python bridge they install
-for f in install-hooks.sh install-codex-hooks.sh install-gemini-hooks.sh hook.py; do
+for f in install-hooks.sh install-codex-hooks.sh install-gemini-hooks.sh python.sh agent_hooks.py hook.py; do
     cp "HookInstaller/$f" "$RESOURCES/$f"
     chmod +x "$RESOURCES/$f"
 done

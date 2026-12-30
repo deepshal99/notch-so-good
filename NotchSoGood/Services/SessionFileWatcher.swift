@@ -1,9 +1,10 @@
 import Foundation
 
 /// Watches Claude Code's JSONL conversation files for interrupt signals.
-/// When a user presses Ctrl+C during a tool execution, the JSONL file gets a
-/// tool_result entry with `is_error: true` and content containing "interrupted".
-/// We detect this to immediately dismiss pending permission dialogs.
+/// When someone presses Esc during a turn, Claude Code writes a line it only
+/// ever uses for that ("[Request interrupted by user…"), as its own message or
+/// as a failed tool's result. A command that merely prints the word
+/// "interrupted" isn't one. We use it to take the session's waiting cards down.
 class SessionFileWatcher {
     static let shared = SessionFileWatcher()
 
@@ -156,7 +157,15 @@ class SessionFileWatcher {
         let newData = fileHandle.readDataToEndOfFile()
         guard !newData.isEmpty else { return }
 
-        let newOffset = readFrom + UInt64(newData.count)
+        // Only whole lines: one still being written is read next time.
+        guard let lastNewline = newData.lastIndex(of: 0x0A) else {
+            if newData.count > 8_000_000 {
+                lock.lock(); watchers[sessionId]?.fileOffset = readFrom + UInt64(newData.count); lock.unlock()
+            }
+            return
+        }
+        let whole = newData[newData.startIndex...lastNewline]
+        let newOffset = readFrom + UInt64(whole.count)
 
         // Update offset
         lock.lock()
@@ -165,36 +174,34 @@ class SessionFileWatcher {
 
         // Parse new lines for interrupt signals. Transcripts carry whole tool
         // results; only lines that could be an interrupt are worth parsing.
-        guard newData.range(of: Data("nterrupt".utf8)) != nil,
-              let text = String(data: newData, encoding: .utf8) else { return }
+        guard whole.range(of: Data("[Request interrupted".utf8)) != nil,
+              let text = String(data: whole, encoding: .utf8) else { return }
 
-        for line in text.split(separator: "\n") where line.contains("nterrupt") {
+        for line in text.split(separator: "\n") where line.contains("[Request interrupted") {
             guard let data = line.data(using: .utf8),
                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
                 continue
             }
 
-            // Interrupts show up two ways: a failed tool_result ("…interrupted by
-            // user for tool use"), or, when Esc lands mid-reply, a user text
-            // block "[Request interrupted by user]".
             guard json["type"] as? String == "user", let message = json["message"] as? [String: Any] else { continue }
-            if let text = message["content"] as? String, text.hasPrefix("[Request interrupted by user") {
+            if let text = message["content"] as? String, Self.isInterrupt(text) {
                 handleInterrupt(sessionId: sessionId)
                 return
             }
             for block in message["content"] as? [[String: Any]] ?? [] {
-                if block["type"] as? String == "tool_result", block["is_error"] as? Bool == true,
-                   (block["content"] as? String ?? "").localizedCaseInsensitiveContains("interrupted") {
-                    handleInterrupt(sessionId: sessionId)
-                    return
-                }
-                if block["type"] as? String == "text",
-                   (block["text"] as? String ?? "").hasPrefix("[Request interrupted by user") {
+                let failed = block["type"] as? String == "tool_result" && block["is_error"] as? Bool == true
+                let said = block["type"] as? String == "text"
+                if (failed && Self.isInterrupt(block["content"] as? String ?? ""))
+                    || (said && Self.isInterrupt(block["text"] as? String ?? "")) {
                     handleInterrupt(sessionId: sessionId)
                     return
                 }
             }
         }
+    }
+
+    static func isInterrupt(_ text: String) -> Bool {
+        text.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("[Request interrupted by user")
     }
 
     private func handleInterrupt(sessionId: String) {

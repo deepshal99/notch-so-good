@@ -11,6 +11,7 @@ struct NotchTile: View {
     /// Live Metal, or a still frame. Menu bar windows never composite a live
     /// Metal layer (the character stayed blank there), so the menu uses a still.
     var live = true
+    var celebrate: PeekTrick? = nil
 
     /// A badge's notch covers the character's grip; elsewhere it's a sliver.
     private var notch: CGSize {
@@ -22,7 +23,7 @@ struct NotchTile: View {
     var body: some View {
         Group {
             if live {
-                CharacterView(state: state, framing: framing, kind: kind, framesPerSecond: 30)
+                CharacterView(state: state, framing: framing, kind: kind, framesPerSecond: 30, celebrate: celebrate)
             } else {
                 CharacterStill(state: state, kind: kind, framing: framing, size: size)
             }

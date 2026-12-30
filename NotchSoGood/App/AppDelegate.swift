@@ -9,9 +9,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     override init() {
         #if DEBUG
         DebugSnapshots.runIfRequested()
+        let updates = !StateCheck.isOn
+        #else
+        let updates = true
         #endif
         updaterController = SPUStandardUpdaterController(
-            startingUpdater: true,
+            startingUpdater: updates,
             updaterDelegate: Updates.shared,
             userDriverDelegate: Updates.shared
         )
@@ -19,6 +22,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        #if DEBUG
+        if StateCheck.isOn { StateCheck.run(); return }
+        #endif
         SettingsWindowController.shared.updater = updaterController.updater
         Updates.shared.updater = updaterController.updater
         MenuBarController.shared.install()

@@ -23,14 +23,25 @@ class TransparentHostingView: NSHostingView<AnyView> {
 class NotchPanel: NSPanel {
     var onCancel: (() -> Void)?
 
-    /// Whether this panel appears over another app's full-screen space. Only
-    /// what needs you does; the pill and finished cards stay out of the way.
-    var showsOverFullScreen = true {
-        didSet {
-            collectionBehavior = showsOverFullScreen
-                ? [.stationary, .canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
-                : [.stationary, .canJoinAllSpaces, .ignoresCycle]
-        }
+    /// The same panel, made again: a new window with this one's content, place
+    /// and behaviour; this one goes.
+    ///
+    /// The window server adds a panel to every space, full-screen ones
+    /// included, only while it's on screen. One that was hidden when an app
+    /// went full screen comes back without that space, and nothing short of a
+    /// new window puts it there (not showing it again, not setting its
+    /// behaviour again): the card is up on the desktop, and missing where you are.
+    func renewed() -> NotchPanel {
+        let fresh = NotchPanel(contentRect: frame)
+        fresh.level = level
+        fresh.onCancel = onCancel
+        fresh.acceptsTyping = acceptsTyping
+        fresh.alphaValue = alphaValue
+        let content = contentView
+        contentView = nil
+        fresh.contentView = content
+        orderOut(nil)
+        return fresh
     }
 
     init(contentRect: NSRect) {
@@ -53,10 +64,26 @@ class NotchPanel: NSPanel {
         isMovableByWindowBackground = false
         hidesOnDeactivate = false
         animationBehavior = .none
+        #if DEBUG
+        if StateCheck.isGhost { super.alphaValue = 0 }
+        #endif
         ignoresMouseEvents = true
         // Needed so local mouseMoved monitors fire while the panel is interactive
         acceptsMouseMovedEvents = true
     }
+
+    #if DEBUG
+    /// In the state check a panel is really there, but nobody sees or clicks it.
+    private var wantedAlpha: CGFloat = 1
+    override var alphaValue: CGFloat {
+        get { StateCheck.isGhost ? wantedAlpha : super.alphaValue }
+        set { if StateCheck.isGhost { wantedAlpha = newValue } else { super.alphaValue = newValue } }
+    }
+    override var ignoresMouseEvents: Bool {
+        get { super.ignoresMouseEvents }
+        set { super.ignoresMouseEvents = newValue || StateCheck.isGhost }
+    }
+    #endif
 
     /// A question card takes typing (its "Other" answer). The panel never
     /// activates the app, so focus goes straight back to where it was.
@@ -78,6 +105,11 @@ class NotchPanel: NSPanel {
 /// is click-through everywhere except the pill area. Drives hover state for SwiftUI.
 class PillHoverMonitor: ObservableObject {
     @Published var isHovered = false
+
+    /// A pointer on its way to a menu crosses the notch all day: it opens only
+    /// once the pointer has stayed this long.
+    private static let intent: TimeInterval = 0.12
+    private var opening: DispatchWorkItem?
 
     private var globalMonitor: Any?
     private var localMonitor: Any?
@@ -110,7 +142,11 @@ class PillHoverMonitor: ObservableObject {
         if let m = localMonitor { NSEvent.removeMonitor(m) }
         globalMonitor = nil
         localMonitor = nil
+        opening?.cancel()
+        opening = nil
         panel?.ignoresMouseEvents = true
+        // Nothing is watching the pointer now, so it can't be told to close later.
+        if isHovered { isHovered = false }
     }
 
     private func update() {
@@ -129,10 +165,22 @@ class PillHoverMonitor: ObservableObject {
         // each set is a WindowServer round trip.
         if panel.ignoresMouseEvents == inside { panel.ignoresMouseEvents = !inside }
 
-        if inside != isHovered {
-            self.isHovered = inside
+        if !inside {
+            opening?.cancel()
+            opening = nil
+            if isHovered { isHovered = false }
+        } else if !isHovered, opening == nil {
+            let open = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                self.opening = nil
+                if self.collapsedScreenRect.insetBy(dx: -4, dy: -4).contains(NSEvent.mouseLocation) { self.isHovered = true }
+            }
+            opening = open
+            DispatchQueue.main.asyncAfter(deadline: .now() + Self.intent, execute: open)
         }
     }
+
+    func isWatching(_ panel: NotchPanel) -> Bool { self.panel === panel && globalMonitor != nil }
 
     deinit { stop() }
 }
@@ -163,6 +211,12 @@ class NotificationHoverMonitor {
             return event
         }
         update()
+    }
+
+    /// The card moved to another window; the pointer didn't.
+    func move(to panel: NotchPanel) {
+        self.panel = panel
+        panel.ignoresMouseEvents = !inside
     }
 
     func stop() {

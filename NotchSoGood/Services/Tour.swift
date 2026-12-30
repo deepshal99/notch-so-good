@@ -90,7 +90,7 @@ final class Tour {
             card = NotchNotification(type: .general, message: "Quick practice run? 30 seconds.", title: "Hi, I'm \(name)")
             card.tour = TourStep(index: 0, total: Self.total, primary: "Show me", celebrate: "wave")
         case 1:
-            card = NotchNotification(type: .permission, message: "Practice: Allow, or ⌃⌥A", title: "Run command",
+            card = NotchNotification(type: .permission, message: "Practice: Allow, or ⌃⌥A", title: "\(name) wants to run",
                                      permissionRequestId: "tour-allow", toolName: "Bash", detail: "echo \"hi, \(name)\"",
                                      interaction: .permission(always: nil))
             card.tour = TourStep(index: 1, total: Self.total)

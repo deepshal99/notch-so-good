@@ -10,7 +10,19 @@ const pop = (t, f = 10, z = 5) => (t < 0 ? 1 : Math.exp(-z * t) * Math.cos(f * t
 const hash = i => { const x = Math.sin(i * 127.1 + 311.7) * 43758.5453; return x - Math.floor(x); };
 const fmodPos = (a, b) => { const m = a % b; return m < 0 ? m + b : m; };
 const bump = (x, dur) => (x > 0 && x < dur ? Math.sin((Math.PI * x) / dur) : 0);
-const blinkAt = (t, period = 3.7, dur = 0.14) => { const k = fmodPos(t, period); return k < dur ? Math.sin((Math.PI * k) / dur) : 0; };
+// A blink: the lid drops fast, rests a moment, and opens more slowly.
+const blinkCurve = (x, dur = 0.2) => { if (!(x > 0 && x < dur)) return 0; const u = x / dur; return u < 0.34 ? sstep(0, 0.34, u) : 1 - sstep(0.42, 1, u); };
+const blinkAt = (t, period = 3.7) => blinkCurve(fmodPos(t, period));
+// A smooth 0→1→0 swell lasting `dur`, with no kink at either end.
+const swell = (x, dur) => { if (!(x > 0 && x < dur)) return 0; const k = Math.sin((Math.PI * x) / dur); return k * k; };
+// Breathing: a sine whose depth and pace drift a little, so no two breaths are the same.
+const breath = (t, rate, phase = 0) => Math.sin(t * rate + phase + 0.35 * Math.sin(t * 0.23 + phase)) * (1 + 0.22 * Math.sin(t * 0.37 + 1.3));
+// "Needs you" knocks twice every few seconds: 0…1, two swells close together.
+const knock = t => { if (!(t > 1.5)) return 0; const c = fmodPos(t - 1.5, 2.9); return swell(c, 0.3) + 0.75 * swell(c - 0.3, 0.3); };
+// "Heads-up" shivers for a moment every few seconds, 0…1, and holds still in between.
+const shiver = t => swell(fmodPos(t, 2.8) - 0.12, 0.6);
+// The small ongoing sways of "done" and "error" are for the livelier motion styles only.
+const lively = A => sstep(0.55, 0.9, A);
 
 function taps(t, rate) {
   const b = t * rate, i = Math.floor(b), f = b - i;
@@ -29,8 +41,8 @@ function read(t) {
 }
 function lifeBlink(t) {
   const per = 4.2, i = Math.floor(t / per), c = t - i * per, at = 0.5 + hash(i) * 2.8;
-  let b = bump(c - at, 0.15);
-  if (hash(i + 41) > 0.72) b = Math.max(b, bump(c - at - 0.27, 0.15));
+  let b = blinkCurve(c - at);
+  if (hash(i + 41) > 0.72) b = Math.max(b, blinkCurve(c - at - 0.3));
   return b;
 }
 function glance(t) {
@@ -84,7 +96,7 @@ function eyeColor(name) {
   return lum < 0.42 ? [0.97, 0.97, 0.98] : [0.05, 0.05, 0.06];
 }
 
-const MOTION = { omega: 10.5, zeta: 0.3, amp: 1.3, speed: 0.92, wobble: 0.17, goo: 0.07, sag: 1 }; // Gooey
+const MOTION = { omega: 11, zeta: 0.45, amp: 1.3, speed: 0.92, wobble: 0.17, goo: 0.07, sag: 1, soft: 1, jiggle: 19, jiggleDamping: 0.22 }; // Gooey
 const SPEC = { squashPivotY: 0.8, face: [0, -0.08], eyeSeparation: 0.3, eyeSize: [0.085, 0.19], aura: 0 };
 
 // ---------------------------------------------------------------- pose
@@ -93,9 +105,12 @@ function newPose() {
     pos: [0, 0, 0], pivotX: 0, roll: 0, yaw: 0, pitch: 0, squash: 1, spin: 0, spinR: 0,
     gaze: [0, 0], eye: [1, 0, 0, 0, 0], eyeScale: 1, lid: [0, 0], blink: 0, think: 0,
     glow: 0.5, rim: 0.3, dark: 0, accent: [1, 1, 1], p: [0, 0, 0, 0, 0, 0, 0, 0],
+    // the soft body, set by the puppet after everything else and never blended: how far the belly
+    // trails sideways, how much weight has sunk to the bottom, where a paw that let go has swung to
+    bend: 0, pear: 0, dangle: [0, 0],
   };
 }
-const clone = P => ({ ...P, pos: [...P.pos], gaze: [...P.gaze], eye: [...P.eye], lid: [...P.lid], accent: [...P.accent], p: [...P.p] });
+const clone = P => ({ ...P, pos: [...P.pos], gaze: [...P.gaze], eye: [...P.eye], lid: [...P.lid], accent: [...P.accent], p: [...P.p], dangle: [...P.dangle] });
 function blend(a, b, k) {
   const l = (x, y) => x + (y - x) * k;
   const o = clone(b);
@@ -113,7 +128,7 @@ function blend(a, b, k) {
   return o;
 }
 
-function face(s, t, P) {
+function face(s, t, A, P) {
   P.accent = [...STATES[s]];
   switch (s) {
     case 'idle': P.eye = [0, 0, 0, 1, 0]; P.glow = 0.12; P.rim = 0.08; P.gaze = [0, -0.03]; break;
@@ -129,20 +144,28 @@ function face(s, t, P) {
       P.blink = lifeBlink(t + 1.3) * (1 - P.think);
       P.eyeScale = 0.92; P.glow = 0.55 + 0.1 * Math.sin(t * 2.5); P.rim = 0.4; break;
     }
-    case 'need':
-      P.eyeScale = 1.2; P.gaze = [0, -0.05]; P.glow = 0.85 + 0.15 * Math.sin(t * 4); P.rim = 1.0 + 0.4 * Math.exp(-3 * t);
-      P.blink = t > 2 ? blinkAt(t, 4.2) : 0; break;
+    case 'need': {
+      // eyes wide and on you; the light swells with each knock
+      const k = knock(t);
+      P.eyeScale = 1.2 + 0.07 * k; P.gaze = [0, -0.05];
+      P.glow = 0.8 + 0.2 * k; P.rim = 1.0 + 0.4 * Math.exp(-3 * t) + 0.45 * k;
+      P.blink = t > 2 ? lifeBlink(t + 2.2) : 0; break;
+    }
     case 'done':
-      P.eye = [0, 1, 0, 0, 0]; P.eyeScale = 0.85; P.gaze = [0, 0.02]; P.glow = 0.6 + 0.6 * Math.exp(-1.5 * t); P.rim = 0.9; break;
+      P.eye = [0, 1, 0, 0, 0]; P.eyeScale = 0.85 + 0.17 * swell(t - 0.1, 0.5); P.gaze = [0, 0.02];
+      P.glow = 0.6 + 0.6 * Math.exp(-1.5 * t); P.rim = 0.9; break;
     case 'warn': {
+      // wary: half-lidded eyes that dart from side to side, and a swell of light with each shiver
       P.eyeScale = 0.92; P.lid = [0.32, 0.42];
-      const g = Math.sin(t * 1.9);
-      P.gaze = [0.07 * g * Math.abs(g), -0.02]; P.blink = blinkAt(t + 0.5, 3.1);
-      P.glow = 0.55 + 0.35 * (0.5 + 0.5 * Math.sin(t * 3.2)); P.rim = 0.7; break;
+      const c = fmodPos(t, 2.8), sh = shiver(t);
+      P.gaze = [0.07 * (2 * sstep(0.7, 0.78, c) - 2 * sstep(2.1, 2.18, c) - 1), -0.02]; P.blink = blinkAt(t + 0.5, 3.1);
+      P.glow = 0.55 + 0.35 * sh; P.rim = 0.7 + 0.2 * sh; break;
     }
     case 'error':
+      // a lamp failing: it stutters as it goes out, then holds low and catches now and then
       P.eye = [0, 0, 1, 0, 0]; P.eyeScale = 0.85;
-      P.glow = t < 1.2 ? (hash(Math.floor(t * 16)) > 0.4 ? 1 : 0.15) : 0.7; P.rim = 1; break;
+      P.glow = t < 0.9 ? (hash(Math.floor(t * 11)) > 0.45 ? 1 : 0.3) : 0.7 * (1 - 0.5 * lively(A) * swell(fmodPos(t, 5.3) - 4.8, 0.3));
+      P.rim = 1; break;
   }
 }
 
@@ -150,48 +173,73 @@ function face(s, t, P) {
 function body(s, t, A, P) {
   switch (s) {
     case 'idle': {
-      const c = fmodPos(t, 9), k = c > 5.4 && c < 7.9 ? Math.sin((Math.PI * (c - 5.4)) / 2.5) : 0;
-      P.pos[1] = -0.38 + 0.03 * Math.sin(t * 1.3) - 0.42 * k;
-      P.squash = 1 + 0.025 * Math.sin(t * 1.3 + 0.8);
+      // Dozing just under the notch, breathing. Every so often it slips out, looks one way and
+      // the other, and tucks back in. The longer nothing happens the sleepier it gets.
+      const sl = sstep(40, 110, t), rate = 1.3 - 0.35 * sl;
+      const per = 9 + 3 * sl, i = Math.floor(t / per), c = t - i * per - (4.6 + 1.2 * hash(i + 11));
+      const out = sstep(0, 0.45, c) * (1 - sstep(2.0, 2.7, c));
+      P.pos[1] = -0.38 + (0.03 + 0.012 * sl) * breath(t, rate) - (0.42 - 0.16 * sl) * out;
+      P.squash = 1 + (0.025 + 0.012 * sl) * breath(t, rate, 0.8);
       P.roll = 0.04 * Math.sin(t * 0.6);
-      if (k > 0.05) {
-        const o = sstep(0.25, 0.6, k);
-        P.eye = [o, 0, 0, 1 - o, 0]; P.gaze = [0.1 * Math.sin((c - 5.4) * 2.6) * o, -0.02]; P.glow = 0.12 + 0.2 * k;
+      if (out > 0.02) {
+        const o = sstep(0.3, 0.75, out);
+        const look = keys(c, [[0.45, 0], [0.55, -1], [1.05, -1], [1.17, 1], [1.7, 1], [1.82, 0]]);
+        P.eye = [o, 0, 0, 1 - o, 0]; P.gaze = [0.1 * look * o * (1 - 0.6 * sl), -0.02];
+        P.lid = [0.3 * sl * o, 0]; P.glow = 0.12 + 0.2 * out;
       }
       break;
     }
     case 'work': {
       const g = glance(t);
-      P.pos[1] = -0.9 + 0.025 * Math.sin(t * 1.9); P.squash = 1 + 0.02 * Math.sin(t * 1.9 + 1);
+      P.pos[1] = -0.9 + 0.025 * breath(t, 1.9); P.squash = 1 + 0.02 * breath(t, 1.9, 1);
       P.yaw = -P.gaze[0] * 1.6; P.pitch = 0.12 * g.k * (g.dir[1] < 0 ? 1 : 0);
       P.roll = 0.14 * A * fidget(t);
       P.p[0] = 0.07 * taps(t, 3.1) * A; P.p[1] = 0.07 * taps(t + 0.17, 3.1) * A;
       break;
     }
     case 'think':
-      P.pos[1] = -0.86 + 0.02 * Math.sin(t * 1.5); P.squash = 1 + 0.02 * Math.sin(t * 1.5 + 1);
+      P.pos[1] = -0.86 + 0.02 * breath(t, 1.5); P.squash = 1 + 0.02 * breath(t, 1.5, 1);
       P.roll = 0.14 * A + 0.04 * Math.sin(t * 0.8) + 0.1 * A * fidget(t + 4); P.pitch = -0.1; break;
-    case 'need':
-      P.pos[1] = -1.22 + 0.04 * Math.sin(t * 3); P.pitch = 0.12; P.roll = 0.22 * A * Math.sin(t * 4.2) * (0.6 + 0.4 * Math.exp(-t)); break;
-    case 'done':
-      P.pos[1] = -0.92 - 0.35 * A * pop(t, 9, 3.5); P.squash = 1 + 0.08 * A * pop(t, 9, 3.5); break;
-    case 'warn':
-      P.pos[1] = -0.36; P.roll = 0.025 * A * Math.sin(t * 30); P.p[2] = -0.1; P.p[3] = -0.1; break;
-    case 'error':
-      P.pos[1] = -1.35 - 0.2 * A * pop(t, 7, 2.5); P.pivotX = 0.56; P.roll = -0.32 - 0.12 * A * pop(t, 6, 1.8); P.p[0] = 1; break;
+    case 'need': {
+      // Hangs at arm's length, leaning toward you. It swings in, the swing dies away, and then
+      // every few seconds it knocks twice: a small double dip out of the notch.
+      const k = knock(t);
+      P.pos[1] = -1.2 + 0.02 * breath(t, 1.7) - 0.085 * A * k;
+      P.squash = 1 + 0.03 * A * k;
+      P.pitch = 0.12 + 0.09 * k;
+      P.roll = 0.17 * A * Math.sin(t * 4.4) * Math.exp(-1.1 * t) + 0.02 * Math.sin(t * 1.1);
+      break;
+    }
+    case 'done': {
+      // A small crouch up, a hop down with a shimmy, then a slow, pleased sway.
+      const u = t - 0.1, rest = sstep(1.1, 2.3, t) * lively(A);
+      P.pos[1] = -0.92 + 0.07 * swell(t, 0.22) - (u > 0 ? 0.3 * A * Math.exp(-3.4 * u) * Math.sin(8.6 * u) : 0) + 0.02 * breath(t, 1.5) * rest;
+      P.squash = 1 - 0.06 * swell(t, 0.22) + 0.02 * breath(t, 1.5, 1) * rest;
+      P.roll = (u > 0 ? 0.11 * A * Math.exp(-2.4 * u) * Math.sin(10.5 * u) : 0) + 0.035 * Math.sin(t * 0.9) * rest;
+      break;
+    }
+    case 'warn': {
+      // Tucked up and peeking out warily. A shiver runs through it every few seconds; in between it holds still.
+      const sh = shiver(t);
+      P.pos[1] = -0.36 + 0.035 * sh + 0.012 * breath(t, 1.6);
+      P.roll = 0.03 * A * Math.sin(t * 31) * sh; P.p[2] = -0.1; P.p[3] = -0.1;
+      break;
+    }
+    case 'error': {
+      // Lets go with one paw and swings down on the other like a dead weight. The swing dies
+      // away; the paw that still holds slides in so the body stays inside the pill.
+      const sw = Math.exp(-1.25 * t) * Math.cos(5.0 * t);
+      P.pos = [-0.1, -1.16, 0]; P.pivotX = 0.3; P.p[3] = -0.26;
+      P.roll = -0.3 * (1 - sw) + 0.018 * Math.sin(t * 0.8) * sstep(2, 4, t) * lively(A);
+      P.p[0] = 1;
+      break;
+    }
   }
 }
 
-function springCurve(t, M) {
-  const w = M.omega, z = M.zeta;
-  if (t <= 0) return 0;
-  if (z >= 1) return 1 - Math.exp(-w * t) * (1 + w * t);
-  const wd = w * Math.sqrt(1 - z * z);
-  return 1 - Math.exp(-z * w * t) * (Math.cos(wd * t) + ((z * w) / wd) * Math.sin(wd * t));
-}
 function target(s, t, M) {
   const P = newPose(), ts = t * M.speed;
-  face(s, ts, P);
+  face(s, ts, M.amp, P);
   body(s, ts, M.amp, P);
   return P;
 }
@@ -199,7 +247,13 @@ function target(s, t, M) {
 // ---------------------------------------------------------------- tricks
 export const TRICKS = {
   peekaboo: 3.3, oneHand: 3.4, pullUp: 3.0, monkeyBars: 3.9, twirl: 3.6, slip: 2.9, wave: 3.0, stretch: 2.6,
+  // answers to the user: a nod for "yes", a shake of the head for "no"
+  nod: 0.9, shake: 1.0,
 };
+// An answer starts at once, over whatever is playing, and a state change doesn't cut it short.
+const isAnswer = k => k === 'nod' || k === 'shake';
+// How long a trick takes to blend in over the pose underneath, and back out at the end.
+const fade = k => (isAnswer(k) ? [0.06, 0.3] : [0.3, 0.4]);
 function keys(u, k) {
   if (u <= k[0][0]) return k[0][1];
   if (u >= k[k.length - 1][0]) return k[k.length - 1][1];
@@ -238,8 +292,8 @@ function trickPose(trick, u, base) {
       P.roll = 0.03 * Math.sin(u * 24) * up; break;
     }
     case 'monkeyBars': {
-      const R = keys(u, [[0.2, 0], [0.45, 0.28], [0.8, 0.28], [1.05, 0.55], [2.6, 0.55], [2.85, 0.28], [3.2, 0.28], [3.45, 0]]);
-      const L = keys(u, [[0.5, 0], [0.75, 0.28], [1.1, 0.28], [1.35, 0.55], [2.3, 0.55], [2.55, 0.28], [2.9, 0.28], [3.15, 0]]);
+      const R = keys(u, [[0.2, 0], [0.45, 0.25], [0.8, 0.25], [1.05, 0.5], [2.6, 0.5], [2.85, 0.25], [3.2, 0.25], [3.45, 0]]);
+      const L = keys(u, [[0.5, 0], [0.75, 0.25], [1.1, 0.25], [1.35, 0.5], [2.3, 0.5], [2.55, 0.25], [2.9, 0.25], [3.15, 0]]);
       const liftR = bump(u - 0.2, 0.25) + bump(u - 0.8, 0.25) + bump(u - 2.6, 0.25) + bump(u - 3.2, 0.25);
       const liftL = bump(u - 0.5, 0.25) + bump(u - 1.1, 0.25) + bump(u - 2.3, 0.25) + bump(u - 2.9, 0.25);
       P.p[1] = 0.4 * liftR; P.p[0] = 0.4 * liftL; P.p[3] = R; P.p[2] = -L;
@@ -256,10 +310,11 @@ function trickPose(trick, u, base) {
       P.eye = eyes({ happy: keys(u, [[2.45, 0], [2.6, 1]]) }); P.gaze = [0, -0.04]; break;
     }
     case 'slip': {
+      // the paw that still holds slides in as it takes the weight, so the swing stays inside the pill
       const w = keys(u, [[0.35, 0], [0.45, 1], [1.5, 1], [1.8, 0]]);
-      P.p[0] = w; P.pivotX = 0.56 * w;
-      P.roll = -0.28 * w - 0.16 * popAt(u, 0.45, 8, 3) * (u < 1.8 ? 1 : 0);
-      P.pos[1] = base.pos[1] - 0.16 * w;
+      P.p[0] = w; P.p[3] = -0.24 * w; P.pivotX = 0.32 * w;
+      P.roll = -0.28 * w - 0.13 * popAt(u, 0.45, 8, 3) * (u < 1.8 ? 1 : 0);
+      P.pos[0] = base.pos[0] - 0.16 * w; P.pos[1] = base.pos[1] - 0.16 * w;
       const x = bump(u - 0.45, 0.35) > 0.25 ? 1 : 0;
       const relief = keys(u, [[1.9, 0], [2.0, 1], [2.15, 1], [2.3, 0]]);
       P.eye = eyes({ happy: keys(u, [[2.3, 0], [2.45, 1]]), x, closed: relief });
@@ -278,13 +333,37 @@ function trickPose(trick, u, base) {
       P.roll = 0.05 * Math.sin(u * 5) * keys(u, [[0.6, 0], [0.9, 1], [1.4, 1], [1.5, 0]]);
       P.glow = base.glow + 0.2 * keys(u, [[0.5, 0], [1, 1], [1.5, 0]]);
       P.gaze = [0, 0.04]; break;
+    case 'nod': {
+      // "Yes": one warm dip, chin toward you, with a happy squint on the way down, and it springs
+      // back. Laid over the pose underneath, so whatever the state is doing carries on.
+      const d = Math.exp(-4.2 * u) * Math.sin(8.2 * u);
+      const h = keys(u, [[0.03, 0], [0.15, 1], [0.48, 1], [0.64, 0]]);
+      P.pos[1] = base.pos[1] - 0.36 * d;
+      P.pitch = base.pitch + 0.62 * d;
+      P.squash = base.squash * (1 + 0.04 * d);
+      P.eye = base.eye.map((v, i) => v + ([0, 1, 0, 0, 0][i] - v) * h);
+      P.think = base.think * (1 - h); P.blink = base.blink * (1 - h);
+      P.gaze = [base.gaze[0] * (1 - h), base.gaze[1] * (1 - h) - 0.03 * h];
+      P.glow = base.glow + 0.25 * h; break;
+    }
+    case 'shake': {
+      // "No": two quick, small turns of the head, each smaller than the last, the eyes a touch
+      // ahead of it, and a blink as it settles. Good-natured, never a refusal.
+      const env = sstep(0, 0.06, u) * Math.exp(-1.7 * u) * (1 - sstep(0.68, 0.96, u));
+      const ph = (u * 2 * Math.PI) / 0.38, k = Math.sin(ph) * env;
+      P.yaw = base.yaw + 0.9 * k;
+      P.pos[0] = base.pos[0] + 0.09 * k;
+      P.roll = base.roll - 0.05 * k;
+      P.gaze = [base.gaze[0] - 0.07 * Math.sin(ph + 0.7) * env, base.gaze[1]];
+      P.blink = Math.max(base.blink * (1 - sstep(0, 0.1, u) * (1 - sstep(0.6, 0.7, u))), blinkCurve(u - 0.76)); break;
+    }
   }
   return P;
 }
 function withTrick(trick, u, base) {
   const D = TRICKS[trick];
   if (!(u > 0 && u < D)) return base;
-  const k = sstep(0, 0.3, u) * (1 - sstep(D - 0.4, D, u));
+  const f = fade(trick), k = sstep(0, f[0], u) * (1 - sstep(D - f[1], D, u));
   const T = trickPose(trick, u, base);
   const P = blend(base, T, k);
   P.spin = T.spin;
@@ -294,7 +373,7 @@ function dozePose(base, sleep, t, wake) {
   const P = clone(base);
   const jolt = wake >= 0 ? bump(wake, 0.45) : 0, wide = wake >= 0 ? bump(wake, 0.9) : 0;
   P.pos[1] = base.pos[1] - 0.12 * sleep + 0.035 * Math.sin(t * 1.7) * sleep + 0.2 * jolt;
-  P.squash = base.squash * (1 + 0.03 * Math.sin(t * 1.7 + 0.8) * sleep + (wake >= 0 ? 0.12 * pop(wake, 12, 4) : 0));
+  P.squash = base.squash * (1 + 0.03 * Math.sin(t * 1.7 + 0.8) * sleep + (wake >= 0 ? 0.12 * Math.exp(-4 * wake) * Math.sin(12 * wake) : 0));
   P.roll = base.roll * (1 - sleep) + 0.07 * Math.sin(t * 0.75) * sleep;
   P.eye = base.eye.map((v, i) => v + ([0, 0, 0, 1, 0][i] - v) * sleep);
   P.blink = base.blink * (1 - sleep);
@@ -305,12 +384,51 @@ function dozePose(base, sleep, t, wake) {
   return P;
 }
 
+// ---------------------------------------------------------------- transitions
+// Changing state never cross-fades two poses. The new state's choreography takes over at once,
+// and the difference from where the character was (and, for the body, how fast it was moving)
+// is carried as an offset that dies away. So any state can follow any other, at any moment,
+// without a jump or a stall, and each part settles at its own pace: the eyes and the colour
+// first, the body after them on its spring.
+const BODY = 15, FACE = 13;
+// Everything that carries over a state change, in a fixed order: body, then face, then light.
+const channels = P => [
+  P.pos[0], P.pos[1], P.pos[2], P.roll, P.pitch, P.yaw, P.squash, ...P.p,
+  P.pivotX, P.gaze[0], P.gaze[1], P.eyeScale, P.lid[0], P.lid[1], P.think, P.blink, ...P.eye,
+  P.glow, P.rim, P.dark, ...P.accent,
+];
+function addChannels(P, o) {
+  P.pos[0] += o[0]; P.pos[1] += o[1]; P.pos[2] += o[2]; P.roll += o[3]; P.pitch += o[4]; P.yaw += o[5]; P.squash += o[6];
+  for (let i = 0; i < 8; i++) P.p[i] += o[7 + i];
+  P.pivotX += o[15]; P.gaze[0] += o[16]; P.gaze[1] += o[17]; P.eyeScale = Math.max(0.3, P.eyeScale + o[18]);
+  P.lid[0] += o[19]; P.lid[1] += o[20]; P.think += o[21]; P.blink = clampf(P.blink + o[22], 0, 1);
+  for (let i = 0; i < 5; i++) P.eye[i] = Math.max(0, P.eye[i] + o[23 + i]);
+  P.glow = Math.max(0, P.glow + o[28]); P.rim += o[29]; P.dark += o[30];
+  for (let i = 0; i < 3; i++) P.accent[i] = clampf(P.accent[i] + o[31 + i], 0, 1.2);
+}
+// What is left of the previous pose, `t` seconds after a change.
+function remaining(carry, t, M) {
+  const o = [...carry.offset], w = M.omega, z = M.zeta;
+  const wd = w * Math.sqrt(1 - z * z), e = Math.exp(-z * w * t), c = Math.cos(wd * t), sn = Math.sin(wd * t);
+  for (let i = 0; i < BODY; i++) o[i] = e * (carry.offset[i] * c + ((carry.velocity[i] + z * w * carry.offset[i]) / wd) * sn);
+  // the face and the light ease over without any bounce
+  const f = (1 + 20 * t) * Math.exp(-20 * t), l = (1 + 16 * t) * Math.exp(-16 * t);
+  for (let i = BODY; i < BODY + FACE; i++) o[i] *= f;
+  for (let i = BODY + FACE; i < o.length; i++) o[i] *= l;
+  return o;
+}
+
 // ---------------------------------------------------------------- puppet
 export class Puppet {
   constructor(state = 'idle', now = 0) {
-    this.state = state; this.since = now; this.frozen = null; this.lastPose = null;
-    this.lastNow = null; this.vy = 0; this.lastY = null;
-    this.trick = null; this.dozeFrom = null; this.wokeAt = null; this.greetedAt = null;
+    this.state = state; this.since = now; this.lastPose = null;
+    this.lastNow = null;
+    this.carry = null; this.carryAt = 0;
+    // the pose before the soft body is laid over it, and how fast its body channels are moving
+    this.primary = null; this.velocity = new Array(BODY).fill(0);
+    // the soft body: the belly rides its own spring below the grip, and the head turns a beat after the eyes
+    this.belly = [0, 0]; this.bellyV = [0, 0]; this.anchor = null; this.headLag = null;
+    this.trick = null; this.dozeFrom = null; this.wokeAt = null; this.wokeFrom = 1; this.greetedAt = null;
     // a swing on its grip from outside forces (the island moving, the page scrolling)
     this.swing = 0; this.swingV = 0; this.bounce = 0; this.bounceV = 0;
     // tucked up under the notch (0 out, 1 in): only a sliver of it shows
@@ -322,21 +440,47 @@ export class Puppet {
   }
   setState(s, now) {
     if (s === this.state) return;
-    this.frozen = this.lastPose || this.pose(now);
-    this.state = s; this.since = now; this.trick = null;
-    if (this.dozeFrom != null) { this.dozeFrom = null; this.wokeAt = now; }
+    this.carryOver(now, () => {
+      this.state = s; this.since = now;
+      // an answer to the user plays on over the new state; anything else gives way
+      if (this.trick && !isAnswer(this.trick.kind)) this.trick = null;
+      if (this.dozeFrom != null) { this.wokeFrom = sstep(0, 1.1, now - this.dozeFrom); this.dozeFrom = null; this.wokeAt = now; }
+    });
   }
-  play(trick, now) { if (this.dozeFrom == null) this.trick = { kind: trick, start: now }; }
+  // Start a trick now. Over nothing it simply fades in; over another trick it takes over without a jump.
+  play(trick, now) {
+    if (this.dozeFrom != null) return;
+    if (!this.trick) { this.trick = { kind: trick, start: now }; return; }
+    this.carryOver(now, () => { this.trick = { kind: trick, start: now }; });
+  }
   setDozing(on, now) {
     if (on && this.dozeFrom == null) { this.dozeFrom = now; this.trick = null; }
-    if (!on && this.dozeFrom != null) { this.dozeFrom = null; this.wokeAt = now; }
+    if (!on && this.dozeFrom != null) { this.wokeFrom = sstep(0, 1.1, now - this.dozeFrom); this.dozeFrom = null; this.wokeAt = now; }
   }
   get dozing() { return this.dozeFrom != null; }
   greet(now) { this.greetedAt = now; }
   // An impulse in units/s: sideways swings it, vertical jolts it.
   nudge(dx, dy) { this.swingV += dx; this.bounceV += dy; }
 
-  pose(now) {
+  // Makes `change`, and carries the difference between the pose that was showing and the one now
+  // asked for (and how fast the body was moving) as an offset that dies away.
+  carryOver(now, change) {
+    if (!this.primary) this.pose(now);
+    const from = [...this.primary];
+    // `primary` is the last frame drawn; the body has kept moving since, so it doesn't stall for a frame
+    const since = Math.min(0.05, Math.max(0, now - (this.lastNow ?? now)));
+    for (let i = 0; i < BODY; i++) from[i] += this.velocity[i] * since;
+    change();
+    const to = channels(this.aim(now)), next = channels(this.aim(now + 1 / 120));
+    const offset = to.map((v, i) => from[i] - v), velocity = [];
+    for (let i = 0; i < BODY; i++) velocity.push(clampf(this.velocity[i] - (next[i] - to[i]) * 120, -9, 9));
+    // a paw in mid-air isn't flung on: letting go and catching hold stay quick, not whip-fast
+    for (let i = 7; i <= 8; i++) velocity[i] = clampf(velocity[i], -3, 3);
+    this.carry = { offset, velocity }; this.carryAt = now;
+  }
+
+  // The pose the current state is asking for: its choreography, with a trick, a doze or a greeting laid over it.
+  aim(now) {
     const M = MOTION, t = now - this.since;
     let tgt = target(this.state, t, M);
     if (this.trick) {
@@ -344,18 +488,32 @@ export class Puppet {
       if (u >= TRICKS[this.trick.kind]) this.trick = null; else tgt = withTrick(this.trick.kind, u, tgt);
     }
     if (this.dozeFrom != null) tgt = dozePose(tgt, sstep(0, 1.1, now - this.dozeFrom), now, -1);
-    else if (this.wokeAt != null && now - this.wokeAt < 1.2) tgt = dozePose(tgt, 0, now, now - this.wokeAt);
+    else if (this.wokeAt != null && now - this.wokeAt < 1.2) {
+      // the sleep lifts over a quarter of a second, under the jolt
+      const w = now - this.wokeAt;
+      tgt = dozePose(tgt, this.wokeFrom * (1 - sstep(0, 0.28, w)), now, w);
+    }
     if (this.greetedAt != null && now - this.greetedAt < 0.9) {
       const k = bump(now - this.greetedAt, 0.9);
       tgt.eye = tgt.eye.map((v, i) => v + ([0, 1, 0, 0, 0][i] - v) * k);
       tgt.glow += 0.35 * k; tgt.blink *= 1 - k;
     }
-    let P = tgt;
-    if (this.frozen) {
-      if (t < 2.5) P = blend(this.frozen, tgt, springCurve(t, M));
-      if (t < 1.6) P.squash *= 1 + M.wobble * Math.exp(-5 * t) * Math.sin(17 * t);
+    return tgt;
+  }
+
+  pose(now) {
+    const M = MOTION;
+    const P = clone(this.aim(now));
+    if (this.carry) {
+      const tc = now - this.carryAt;
+      if (tc < 3) addChannels(P, remaining(this.carry, tc, M)); else this.carry = null;
     }
-    const dt = this.lastNow == null ? 0 : Math.min(0.05, Math.max(0, now - this.lastNow));
+    const elapsed = this.lastNow == null ? 0 : now - this.lastNow;
+    const dt = Math.min(0.05, Math.max(0, elapsed));
+    // how fast the body is moving, for the next change to pick up
+    const ch = channels(P);
+    if (dt > 0 && this.primary) for (let i = 0; i < BODY; i++) this.velocity[i] += ((ch[i] - this.primary[i]) / dt - this.velocity[i]) * 0.6;
+    this.primary = ch;
     // outside forces: a damped pendulum for the swing, a spring for the bounce
     if (dt > 0) {
       this.swingV += (-38 * this.swing - 2.6 * this.swingV) * dt; this.swing += this.swingV * dt;
@@ -364,7 +522,6 @@ export class Puppet {
       this.tuck += (this.tuckTarget - this.tuck) * Math.min(1, dt * 5);
       this.pleased += (this.pleasedTarget - this.pleased) * Math.min(1, dt * (this.pleasedTarget ? 7 : 4));
     }
-    P = clone(P);
     P.roll += this.swing; P.pos[1] += this.bounce - this.drop;
     if (this.pleased > 0.002 && !['error'].includes(this.state)) {
       const k = this.pleased;
@@ -372,18 +529,59 @@ export class Puppet {
       P.blink *= 1 - k; P.think *= 1 - k; P.glow += 0.25 * k;
     }
     if (this.tuck > 0.001) { const k = this.tuck; P.pos[1] += (0.42 - P.pos[1]) * k; P.roll *= 1 - 0.6 * k; }
-    if (dt > 0 && this.lastY != null) this.vy += ((P.pos[1] - this.lastY) / dt - this.vy) * 0.25;
-    this.lastY = P.pos[1];
-    P.squash *= 1 + clampf(-this.vy * M.goo, -0.12, 0.22) + M.sag * Math.max(0, -P.pos[1] - 0.6) * 0.05;
+    this.soften(P, dt, elapsed <= 0 || elapsed > 0.25, M);
     this.lastNow = now; this.lastPose = P;
     return P;
+  }
+
+  // Secondary motion, laid over the pose: the head turns a beat after the eyes, and the belly
+  // trails the body, which bends it, stretches it and sinks its weight.
+  soften(P, dt, fresh, M) {
+    const turn = [P.yaw, P.pitch], was = fresh || !this.headLag ? turn : this.headLag, k = 1 - Math.exp(-dt * 11);
+    const lag = [was[0] + (turn[0] - was[0]) * k, was[1] + (turn[1] - was[1]) * k];
+    this.headLag = lag; P.yaw = lag[0]; P.pitch = lag[1];
+
+    // where the belly is, relative to where a rigid body would have it
+    const a3 = fwd([0, -0.5, 0], P, P.pos, [P.pivotX, 0, 0], SPEC.squashPivotY), a = [a3[0], a3[1]];
+    let e = [0, 0];
+    if (fresh || !this.anchor || !(dt > 0)) { this.belly = [...a]; this.bellyV = [0, 0]; } else {
+      const from = this.anchor, w = M.jiggle, z = M.jiggleDamping;
+      let va = [(a[0] - from[0]) / dt, (a[1] - from[1]) / dt];
+      const speed = Math.hypot(va[0], va[1]);
+      if (speed > 14) va = [va[0] * 14 / speed, va[1] * 14 / speed];
+      const n = 4, h = dt / n;
+      for (let i = 1; i <= n; i++) {
+        for (let j = 0; j < 2; j++) {
+          const ai = from[j] + (a[j] - from[j]) * (i / n);
+          this.bellyV[j] += (-w * w * (this.belly[j] - ai) - 2 * z * w * (this.bellyV[j] - va[j])) * h;
+          this.belly[j] += this.bellyV[j] * h;
+        }
+      }
+      e = [this.belly[0] - a[0], this.belly[1] - a[1]];
+      const m = Math.hypot(e[0], e[1]);
+      if (m > 0.3) { e = [e[0] * 0.3 / m, e[1] * 0.3 / m]; this.belly = [a[0] + e[0], a[1] + e[1]]; }
+      if (m < 3e-4 && Math.hypot(this.bellyV[0] - va[0], this.bellyV[1] - va[1]) < 4e-3) { this.belly = [...a]; this.bellyV = va; e = [0, 0]; }   // at rest: exactly still
+    }
+    this.anchor = a;
+    e = [e[0] * M.soft, e[1] * M.soft];
+    const [lx, ly] = R2(-(P.roll + P.spinR), e[0], e[1]);            // into the body's own frame
+    const hang = M.sag * Math.max(0, -P.pos[1] - 0.6);
+    const stretch = clampf(1 - ly / 1.3, 0.88, 1.18);
+    P.bend = clampf(lx * Math.cos(P.yaw + P.spin), -0.3, 0.3);
+    P.squash *= stretch * (1 + hang * 0.05);
+    P.pear = 0.03 + 0.015 * Math.min(hang, 1) + clampf((stretch - 1) * 0.5, -0.03, 0.06);
+    P.dangle = [e[0] * 1.5, e[1] * 1.5];
   }
 }
 
 // ---------------------------------------------------------------- uniforms
-const R2 = (a, x, y) => { const c = Math.cos(a), s = Math.sin(a); return [c * x + s * y, -s * x + c * y]; };
+function R2(a, x, y) { const c = Math.cos(a), s = Math.sin(a); return [c * x + s * y, -s * x + c * y]; }
+// Object space → world space (the inverse of `toObj` and `peekWarp` in the shader).
 function fwd(o, P, pos, pivot, sqY) {
   let [x, y, z] = o;
+  // the soft body: the weight sunk low, the belly trailing
+  const wide = 1 + P.pear * (y - 0.3), low = 0.8 - y;
+  x = x / wide + P.bend * low * low * 0.59; z /= wide;
   [y, z] = R2(-P.pitch, y, z);
   [x, z] = R2(-(P.yaw + P.spin), x, z);
   const s = P.squash; y = (y - sqY) * s + sqY; x /= Math.sqrt(s); z /= Math.sqrt(s);
@@ -398,12 +596,26 @@ function uniforms(P, vp, finish, time, gazeOverride) {
   const pos = [P.pos[0], P.pos[1] + topY, P.pos[2]], pivot = [P.pivotX, topY, 0];
   const limbs = [];
   [-1, 1].forEach((sx, i) => {
-    const sh = fwd([sx * 0.62, 0.32, 0.28], P, pos, pivot, K.squashPivotY);
-    const grip = [sx * (0.56 + P.p[2 + i]), topY - 0.06, 0.3];
+    const sh = fwd([sx * 0.62, 0.3, 0.2], P, pos, pivot, K.squashPivotY);
+    const grip = [sx * (0.56 + P.p[2 + i]), topY - 0.03, 0.3];
     const lift = clampf(P.p[i], 0, 1);
-    const hang = [sh[0] + sx * 0.18, sh[1] - 0.55, sh[2] + 0.1];
+    // a paw that has let go hangs from the shoulder, and swings with the belly
+    const hang = [sh[0] + sx * 0.36 + P.dangle[0], sh[1] - 0.5 + 0.5 * P.dangle[1], sh[2] + 0.12];
     limbs.push({ end: grip.map((g, j) => g + (hang[j] - g) * lift), sh });
   });
+  // Arms are strands of the same goo: thinner the further they stretch (the volume stays), bowing
+  // out when they go slack and trailing the body when it swings. Each paw spreads into a pad
+  // where it holds the notch, and rounds off when it lets go.
+  const arm = [], bow = [], pad = [];
+  [-1, 1].forEach((sx, i) => {
+    const L = Math.hypot(...limbs[i].end.map((v, j) => v - limbs[i].sh[j])), held = 1 - clampf(P.p[i], 0, 1);
+    arm.push(clampf(0.09 * Math.sqrt(0.55 / Math.max(L, 0.3)), 0.056, 0.102));
+    bow.push(sx * Math.max(0, 0.45 - L) * 0.4 * held + 0.6 * P.bend);
+    pad.push(held);
+  });
+  // Halfway between two eye shapes the eye is shut: every change of expression passes through a
+  // blink instead of an in-between shape.
+  const weight = P.eye.reduce((x, y) => x + y, 0), mixed = weight > 1e-4 ? 1 - Math.max(...P.eye) / weight : 0;
   const bot = pos[1] - 1.45;
   const bc = [P.pivotX * 0.5, (topY + 0.1 + bot) / 2, 0];
   const br = Math.max((topY + 0.1 - bot) / 2 + 0.35, 1.5);
@@ -413,7 +625,7 @@ function uniforms(P, vp, finish, time, gazeOverride) {
   return new Float32Array([
     vp.w, vp.h, vp.cx, vp.cy,
     vp.scale, topY, time % 10000, P.squash,
-    K.squashPivotY, K.eyeSeparation, P.blink, P.think,
+    K.squashPivotY, K.eyeSeparation, Math.max(P.blink, sstep(0, 0.42, mixed)), P.think,
     P.glow, P.rim, P.dark, K.aura,
     P.eye[4], 0, 0, 0,
     ...pos, 0, ...pivot, 0,
@@ -423,7 +635,7 @@ function uniforms(P, vp, finish, time, gazeOverride) {
     P.eye[0], P.eye[1], P.eye[2], P.eye[3],
     ...F.base, 0, ...eyeColor(finish), 0, ...P.accent, 0,
     ...bc, br + 0.8,
-    ...P.p.slice(0, 4), ...P.p.slice(4, 8),
+    P.bend, P.pear, arm[0], arm[1], bow[0], bow[1], pad[0], pad[1],
     ...limbs[0].end, 0, ...limbs[1].end, 0, ...limbs[0].sh, 0, ...limbs[1].sh, 0,
   ]);
 }
@@ -463,6 +675,9 @@ out vec4 fragColor;
 #define uEyeCol  U[12].xyz
 #define uAccent  U[13].xyz
 #define uBound   U[14]
+// belly lag, sunk weight, arm radius (left, right) | arm bow (left, right), paw pad (left, right)
+#define uP0      U[15]
+#define uP1      U[16]
 #define uV0      U[17].xyz
 #define uV1      U[18].xyz
 #define uV2      U[19].xyz
@@ -484,19 +699,43 @@ vec3 toObj(vec3 p){
   p.xz = rot2(uRot.y)*p.xz; p.yz = rot2(uRot.z)*p.yz;
   return p;
 }
+// The body is a blob, not a box. Its weight sits low (a little wider at the bottom, narrower at
+// the shoulders), and its belly trails the rest when it moves: a sideways shear that grows toward
+// the bottom. Both are warps of the space the squircle is measured in.
+vec3 peekWarp(vec3 q){
+  float low = 0.8 - q.y;
+  q.x -= uP0.x*low*low*0.59;
+  q.xz *= 1.0 + uP0.y*(q.y - 0.3);
+  return q;
+}
+// An arm is a strand of the same goo: thickest where it flows out of the shoulder, thinnest in the
+// middle, bowed sideways when slack or trailing. a: paw, b: shoulder.
+float peekArm(vec3 p, vec3 a, vec3 b, float bow, float r){
+  vec3 pa = p - a, ba = b - a;
+  float h = clamp(dot(pa, ba)/max(dot(ba, ba), 1e-5), 0.0, 1.0);
+  vec3 d = pa - ba*h; d.x -= bow*4.0*h*(1.0 - h);
+  float g = 1.0 - h;
+  return length(d) - (r + 0.055*h*h*h*h + 0.04*g*g*g);
+}
+// A paw holding the notch spreads into a pad against it; let go, it rounds off.
+float peekPaw(vec3 p, float pad){ return sdEll(p, mix(vec3(0.15, 0.13, 0.15), vec3(0.235, 0.105, 0.2), pad)); }
 float map(vec3 p){
-  vec3 q = toObj(p);
+  vec3 q = peekWarp(toObj(p));
 #if FINISH == 14
   // a touch softer at the corners, as if inflated; still Peek's shape
   float b = sdRoundBox(q, vec3(0.92, 0.80, 0.64), 0.66);
 #else
   float b = sdRoundBox(q, vec3(0.92, 0.80, 0.64), 0.60);
 #endif
-  float pl = sdEll(p - uV0, vec3(0.21, 0.12, 0.19));
-  float pr = sdEll(p - uV1, vec3(0.21, 0.12, 0.19));
-  float al = sdCap(p, uV0, uV2, 0.085);
-  float ar = sdCap(p, uV1, uV3, 0.085);
-  return smin(b, min(min(pl, pr), min(al, ar)), 0.13)*0.82;
+  // the shear stretches distances: step shorter the more it bends
+  float k = 0.82/(1.0 + 0.5*abs(uP0.x));
+  // Most of the body hangs below its arms. Down there the arms can't be nearer than the gap up to
+  // their lowest point, so that gap stands in for them: same surface, half the work.
+  float clear = min(min(uV0.y, uV1.y), min(uV2.y, uV3.y)) - 0.27 - p.y;
+  if (clear > 0.4) return min(b, clear)*k;
+  float l = smin(peekPaw(p - uV0, uP1.z), peekArm(p, uV0, uV2, uP1.x, uP0.z), 0.06);
+  float r = smin(peekPaw(p - uV1, uP1.w), peekArm(p, uV1, uV3, uP1.y, uP0.w), 0.06);
+  return smin(b, min(l, r), 0.13)*k;
 }
 vec3 nrm(vec3 p){
   vec2 k = vec2(1.0, -1.0)*0.0015;
@@ -510,8 +749,10 @@ float ao(vec3 p, vec3 n){
 float sdSeg(vec2 p, vec2 a, vec2 b){ vec2 pa = p - a, ba = b - a; float h = clamp(dot(pa, ba)/dot(ba, ba), 0.0, 1.0); return length(pa - ba*h); }
 float eyeShape(vec2 d, float side){
   float w = uEyeSize.x, h = uEyeSize.y;
-  float hb = max(h*(1.0 - uBlink), w*1.05);
-  float dp = sdSeg(d, vec2(0.0, -hb + w), vec2(0.0, hb - w)) - w;
+  // a blink shuts the eye, whatever its shape, to a short flat line: squashed down, a little wider
+  float shut = 1.0 - 0.86*uBlink;
+  d = vec2(d.x/(1.0 + 0.3*uBlink), d.y/shut);
+  float dp = sdSeg(d, vec2(0.0, -h + w), vec2(0.0, h - w)) - w;
   vec2 cc = vec2(0.0, -h*0.50); float R = h*0.80;
   float da = abs(length(d - cc) - R) - w*0.72; da = smax(da, (cc.y + R*0.15) - d.y, 0.02);
   float k = h*0.52;
@@ -524,7 +765,7 @@ float eyeShape(vec2 d, float side){
     vec2 nl = vec2(-side*sin(uLid.y), cos(uLid.y));
     e = max(e, dot(d - vec2(0.0, h - 2.0*h*uLid.x), nl));
   }
-  return e;
+  return e*shut;
 }
 float thinkDots(vec2 fc){
   float d = 1e9;
@@ -546,12 +787,25 @@ vec4 bgLayer(float minD){
   vec3 aura = uAccent*uGlow*uAura*exp(-max(minD, 0.0)*3.2);
   return vec4(aura, max(aura.r, max(aura.g, aura.b)));
 }
+// The studio Peek is lit in: a big softbox up and to the left (the key), a tall strip light to the
+// right, a dim overhead, a faint sky and a floor that falls away to black. A softbox is a rectangle
+// of light seen in a reflection: d points at it, size is its half width and height (as tangents),
+// soft blurs its edge (a rougher surface, a softer window).
+float softbox(vec3 r, vec3 d, vec2 size, float soft){
+  vec3 ax = normalize(cross(vec3(0.0, 1.0, 0.0), d)), ay = cross(d, ax);
+  float k = dot(r, d);
+  vec2 uv = abs(vec2(dot(r, ax), dot(r, ay)))/max(k, 0.05);
+  vec2 e = 1.0 - smoothstep(size - soft, size + soft, uv);
+  return e.x*e.y*step(0.0, k);
+}
+const vec3 kKeyLight = vec3(-0.5025, 0.7035, 0.5025), kStripLight = vec3(0.7999, 0.3000, 0.5199), kTopLight = vec3(0.0, 0.9701, 0.2425);
 vec3 envMap(vec3 r, float rough){
-  float s1 = smoothstep(0.80 - rough, 0.975, dot(r, normalize(vec3(-0.5, 0.7, 0.5))));
-  float s2 = smoothstep(0.88 - rough, 0.985, dot(r, normalize(vec3(0.8, 0.3, 0.52))))*0.5;
-  float st = smoothstep(0.93 - rough*0.8, 0.99, dot(r, normalize(vec3(0.0, 1.0, 0.25))))*0.35;
+  float soft = 0.17 + rough*0.9;
+  float s1 = softbox(r, kKeyLight, vec2(0.34, 0.24), soft);
+  float s2 = softbox(r, kStripLight, vec2(0.09, 0.36), soft)*0.5;
+  float st = softbox(r, kTopLight, vec2(0.5, 0.13), soft)*0.35;
   float sky = smoothstep(-0.2, 1.0, r.y)*0.10;
-  float hor = smoothstep(-0.02, 0.04, r.y)*smoothstep(0.5, 0.0, r.y)*0.10;
+  float hor = smoothstep(-0.35, 0.1, r.y)*smoothstep(0.6, 0.0, r.y)*0.08;     // the horizon is a soft glow, never a line
   vec3 col = vec3(s1*0.95 + s2 + st + sky + hor);
   col += uAccent*uGlow*smoothstep(0.1, 1.0, dot(r, normalize(vec3(0.0, -0.75, 0.6))))*0.45;
   return col;
@@ -578,14 +832,18 @@ vec4 shade(vec2 xy){
   vec3 p = ro + rd*t, V = -rd;
   if (p.y > uTopY) return bgl;
   vec3 n = nrm(p);
-  vec3 q = toObj(p), nO = rotV(n);
+  vec3 q = peekWarp(toObj(p)), nO = rotV(n);                      // the face rides the soft body
   vec3 L = normalize(vec3(-0.55, 0.8, 0.65));
   float ndl = dot(n, L), dif = max(ndl, 0.0), wrap = max((ndl + 0.6)/1.6, 0.0);
   float ndv = max(dot(n, V), 0.0), f1 = 1.0 - ndv, fres = f1*f1*f1, fres5 = fres*f1*f1;
   if (ndv < 0.45) gEdge = 0.0;
   vec3 R = reflect(rd, n), H = normalize(L + V);
   float nh = max(dot(n, H), 0.0);
+#if FINISH == 0 || FINISH == 11
+  float occ = 1.0;                       // black glass and neon show no occlusion: their bodies are near black to begin with
+#else
   float occ = ao(p, n);
+#endif
   vec3 base = uBase*(1.0 - 0.6*uDark);
   vec3 col;
 #if FINISH == 0
@@ -593,10 +851,13 @@ vec4 shade(vec2 xy){
   // taking a whisper of the hue. Black stays exactly black glass.
   float hi = max(base.r, max(base.g, base.b)), sat = smoothstep(0.004, 0.03, hi - min(base.r, min(base.g, base.b)));
   vec3 tint = mix(vec3(1.0), base/max(hi, 1e-3), 0.5*sat);
-  col = base*(0.2 + 0.8*dif)*mix(1.0, 1.6, sat) + envMap(R, 0.0)*(mix(0.1, 1.0, fres) + 0.26)*tint + pow(nh, 160.0)*1.0;
+  // The studio is close by, not at infinity: the reflection shifts with where on the body the ray
+  // lands, so the flat front carries a slow gradient (lighter above) and reads as a volume.
+  vec3 Rl = normalize(R + (p - uPos)*0.45);
+  col = base*(0.2 + 0.8*dif)*mix(1.0, 1.6, sat) + envMap(Rl, 0.0)*(mix(0.1, 1.0, fres) + 0.26)*tint + pow(nh, 160.0)*1.0;
 #elif FINISH == 2
-  col = base*(0.22 + 0.80*wrap)*occ + envMap(R, 0.0)*(0.04 + 0.6*fres5)*0.9 + pow(nh, 200.0)*0.8;
-  col += vec3(0.05, 0.03, 0.02)*pow(1.0 - dif, 2.0);
+  col = base*(0.22 + 0.80*wrap)*occ + envMap(R, 0.0)*(0.07 + 0.6*fres5)*0.9 + pow(nh, 200.0)*0.8;
+  col += (vec3(0.05, 0.03, 0.02) + base*base*0.06)*pow(1.0 - dif, 2.0);
 #elif FINISH == 5
   vec3 Rl = normalize(R + (p - uPos)*1.1);
   float y = Rl.y + 0.62;
@@ -617,12 +878,10 @@ vec4 shade(vec2 xy){
   // warm floor bounce, with no dark band, so it reads as metal (not mud) in the notch and on white
   vec3 Rl = normalize(R + (p - uPos)*0.8);
   float y = Rl.y;
-  vec3 e = vec3(0.34) + vec3(0.5)*smoothstep(-0.25, 0.9, y);                // sky, brightening upwards
-  e += vec3(0.28)*exp(-pow((y + 0.28)*6.0, 2.0));                             // a soft lit horizon
-  e += vec3(0.12)*smoothstep(-0.2, -0.9, y);                                  // warm bounce off the floor
-  float g1 = smoothstep(0.82, 0.97, dot(Rl, normalize(vec3(-0.5, 0.7, 0.5))));
-  float g2 = smoothstep(0.88, 0.985, dot(Rl, normalize(vec3(0.8, 0.3, 0.52))));
-  e += vec3(1.0)*g1 + vec3(0.5)*g2;
+  vec3 e = vec3(mix(0.33, 0.86, smoothstep(-0.6, 0.8, y)));                  // floor to sky in one sweep
+  e += vec3(0.16)*exp(-pow((y + 0.12)*3.0, 2.0));                             // the horizon, a broad soft glow
+  e += vec3(0.17)*smoothstep(-0.5, -1.0, y);                                  // light off the floor, under the chin
+  e += vec3(1.0)*softbox(Rl, kKeyLight, vec2(0.36, 0.26), 0.2) + vec3(0.5)*softbox(Rl, kStripLight, vec2(0.1, 0.4), 0.14);
   vec3 metal = base*mix(base, vec3(1.0), 0.25);                              // gold colours its own reflections
   col = e*mix(metal, mix(base, vec3(1.0, 0.97, 0.9), 0.5), fres*0.8) + pow(nh, 240.0)*vec3(1.0, 0.97, 0.9)*1.3;
   col *= mix(0.86, 1.0, occ);
@@ -656,7 +915,8 @@ vec4 shade(vec2 xy){
   float broad = pow(max(dot(n, normalize(vec3(-0.35, 0.75, 0.55))), 0.0), 6.0);
   vec3 soft = mix(base, vec3(1.0), 0.55)*broad*0.4;
   vec3 lift = mix(base, vec3(1.0), 0.35)*pow(f1, 2.6)*0.18;
-  col = bodyc + soft + lift + vec3(1.0)*pow(nh, 60.0)*0.1;
+  float window = softbox(R, kKeyLight, vec2(0.3, 0.2), 0.34);              // the key light's window, blurred by the skin
+  col = bodyc + soft + lift + mix(base, vec3(1.0), 0.75)*window*0.2 + vec3(1.0)*pow(nh, 60.0)*0.1;
 #else
   col = base*(0.16 + 0.42*wrap)*occ + envMap(R, 0.45)*(0.12 + 0.55*fres)
       + uAccent*uGlow*pow(ndv, 2.0)*0.22 + vec3(pow(nh, 30.0)*0.12);
@@ -686,7 +946,7 @@ vec4 shade(vec2 xy){
   col = mix(col, ec, eye);
   alpha = max(alpha, eye);
   col += mix(ec, uAccent, 0.4)*halo*0.08*uGlow*(1.0 - eye)*bright;
-  col *= mix(0.25, 1.0, smoothstep(0.0, 0.35, uTopY - p.y));
+  col *= mix(0.3, 1.0, smoothstep(0.0, 0.26, uTopY - p.y));
   col = pow(max(col, vec3(0.0)), vec3(0.94));
   float a = cov*alpha;
   return vec4(col*cov, a) + bgl*(1.0 - a);

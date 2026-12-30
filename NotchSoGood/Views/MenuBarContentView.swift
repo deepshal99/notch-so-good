@@ -17,7 +17,10 @@ struct MenuBarContentView: View {
     /// Reports the content's size so the panel can hug it as it changes.
     var onSize: (CGSize) -> Void = { _ in }
     @State private var axTrusted = AXIsProcessTrusted()
-    @State private var appeared = false
+    /// Apple's installer was opened; the next press tries the hooks again.
+    @State private var toolsAsked = false
+    /// Snapshots start with it already open.
+    @State var appeared = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private let axRecheck = Timer.publish(every: 2, on: .main, in: .common).autoconnect()
 
@@ -35,7 +38,7 @@ struct MenuBarContentView: View {
             VStack(spacing: Island.inset) {
                 if let version = updates.readyVersion { updateCard(version, ready: true) }
                 else if let version = updates.availableVersion { updateCard(version, ready: false) }
-                if notificationManager.hooksInstallFailed { hooksCard }
+                if let problem = notificationManager.hookProblem { hooksCard(problem) }
                 if !axTrusted { accessibilityCard }
                 usageCard
                 footer
@@ -99,8 +102,15 @@ struct MenuBarContentView: View {
         if waitingCount > 0 { return "\(waitingCount) waiting on you" }
         if outOfUsage { return "Out of usage until it resets" }
         if failedCount > 0 { return failedCount == 1 ? "A session stopped on an error" : "\(failedCount) sessions stopped on errors" }
+        if let until = notificationManager.quietUntil, notificationManager.isQuiet {
+            return "Quiet until \(until.formatted(.dateTime.hour().minute()))"
+        }
         if sessionsList.isEmpty { return "\(characterSettings.kind.displayName) is off duty" }
-        return "\(sessionsList.count) session\(sessionsList.count == 1 ? "" : "s") working"
+        let working = sessionsList.filter { $0.status == .running || $0.status == .compacting }.count
+        let unread = sessionsList.filter(\.isUnread).count
+        if unread > 0 { return "\(unread) finished while you were away" }
+        if working == 0 { return "All done" }
+        return "\(working) session\(working == 1 ? "" : "s") working"
     }
 
     private var runway: UsageLimitsStore.LimitWindow? {
@@ -141,10 +151,13 @@ struct MenuBarContentView: View {
                 VStack(spacing: 0) {
                     ForEach(all.prefix(6)) { session in
                         Button {
-                            TerminalLauncher.focusClaudeCode(sessionId: session.id, sourceBundleId: session.sourceBundleId,
-                                                             cwd: session.cwd, sourcePid: session.sourcePid)
+                            onClose()
+                            notificationManager.open(session: session)
                         } label: {
-                            IslandSessionRow(session: session)
+                            IslandSessionRow(session: session, onReply: session.finished == nil ? nil : {
+                                onClose()
+                                notificationManager.reopenFinished(sessionId: session.id)
+                            })
                                 .padding(.leading, column - Island.inset - 3.5)
                                 .padding(.trailing, column - Island.inset)
                                 .frame(height: PillLayout.sessionRow)
@@ -176,7 +189,6 @@ struct MenuBarContentView: View {
                 let windows = limits.windows
                 if windows.isEmpty {
                     HStack(spacing: 8) {
-                        StatusDot(color: Island.tertiary, size: 6)
                         Text(placeholderText)
                             .font(Island.meta)
                             .foregroundColor(Island.secondary)
@@ -191,7 +203,7 @@ struct MenuBarContentView: View {
                     }
                 } else {
                     ForEach(Array(agents(windows).enumerated()), id: \.element) { index, agent in
-                        if index > 0 { Rectangle().fill(Island.hairline).frame(height: 1) }
+                        if index > 0 { Color.clear.frame(height: 2) }
                         agentUsage(agent, windows: windows.filter { $0.source == agent }, now: context.date)
                     }
                 }
@@ -232,7 +244,6 @@ struct MenuBarContentView: View {
 
             ForEach(windows) { window in
                 let low = window.percentLeft < 25
-                let warned = runout?.id == window.id
                 HStack(spacing: 10) {
                     UsageRing(percentLeft: window.percentLeft, diameter: 13, lineWidth: 2.6,
                               tint: UsageTint.notch(window.percentLeft), track: Color.white.opacity(0.16))
@@ -243,7 +254,7 @@ struct MenuBarContentView: View {
                     Spacer(minLength: 8)
                     Text(window.resetsAt.map { UsageLimitsStore.resetCountdown($0) } ?? "–")
                         .font(Island.numeric)
-                        .foregroundColor(warned ? CharacterState.need.color : Island.secondary)
+                        .foregroundColor(Island.secondary)
                         .frame(minWidth: Self.resetColumn, alignment: .trailing)
                     Text("\(window.percentLeft)%")
                         .font(Island.heading.monospacedDigit())
@@ -257,14 +268,11 @@ struct MenuBarContentView: View {
             }
 
             if let runout, let date = runout.runsOut {
-                HStack(spacing: 8) {
-                    StatusDot(color: CharacterState.need.color, size: 6)
-                    Text("\(Self.name(runout)) runs out \(Self.when(date, now: now)) at this pace")
-                        .font(Island.meta)
-                        .foregroundColor(CharacterState.need.color)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                .padding(.top, 2)
+                Text("\(Self.name(runout)) runs out \(Self.when(date, now: now)) at this pace")
+                    .font(Island.meta)
+                    .foregroundColor(CharacterState.need.color)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.top, 2)
             }
         }
     }
@@ -346,20 +354,22 @@ struct MenuBarContentView: View {
         )
     }
 
-    private var hooksCard: some View {
+    private func hooksCard(_ problem: HookProblem) -> some View {
         HStack(spacing: 10) {
             StatusDot(color: CharacterState.error.color)
             VStack(alignment: .leading, spacing: 2) {
-                Text("Couldn't connect to Claude Code")
+                Text(problem.title)
                     .font(Island.heading)
                     .foregroundColor(Island.primary)
-                Text("Hooks didn't install, so sessions won't show up.")
+                Text(problem.detail)
                     .font(Island.detail)
                     .foregroundColor(Island.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
             Spacer(minLength: 8)
-            Button("Retry") { notificationManager.installHooks() }
+            Button(problem == .needsTools && !toolsAsked ? "Install" : "Retry") {
+                if problem == .needsTools && !toolsAsked { toolsAsked = true; notificationManager.installTools() } else { notificationManager.installHooks() }
+            }
                 .buttonStyle(.plain)
                 .font(Island.button)
                 .foregroundColor(.black)
@@ -414,19 +424,25 @@ struct MenuBarContentView: View {
         )
     }
 
-    // MARK: - Footer (the permission card's buttons)
+    // MARK: - Footer
 
+    /// Quiet for an hour, then the two that leave the menu.
     private var footer: some View {
-        HStack(spacing: 8) {
-            IslandButton(label: "Quit", shortcut: "⌘Q", style: .secondary, hint: "Quits Notch So Good") {
-                NSApplication.shared.terminate(nil)
+        let quiet = notificationManager.isQuiet
+        return HStack(spacing: 8) {
+            IslandIconButton(icon: quiet ? "moon.fill" : "moon", help: quiet ? "Turn quiet off" : "Quiet for an hour. Approvals and questions still show, silently.",
+                             label: quiet ? "Turn quiet off" : "Quiet for an hour", selected: quiet) {
+                notificationManager.quietUntil = quiet ? nil : Date().addingTimeInterval(3600)
             }
-            .keyboardShortcut("q", modifiers: .command)
-            IslandButton(label: "Settings", shortcut: "⌘,", style: .primary, hint: "Opens Settings") {
+            IslandButton(label: "Settings", shortcut: "⌘,", style: .secondary, hint: "Opens Settings") {
                 onClose()
                 SettingsWindowController.shared.show()
             }
             .keyboardShortcut(",", modifiers: .command)
+            IslandButton(label: "Quit", shortcut: "⌘Q", style: .secondary, hint: "Quits Notch So Good") {
+                NSApplication.shared.terminate(nil)
+            }
+            .keyboardShortcut("q", modifiers: .command)
         }
     }
 }

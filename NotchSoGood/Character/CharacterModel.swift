@@ -304,15 +304,23 @@ enum CharacterMotion: String, CaseIterable, Identifiable {
         }
     }
 
+    /// `omega`/`zeta`: the spring a state change settles on. `amp`/`speed`: how big and how
+    /// fast the choreography plays. `soft`, `jiggle`, `jiggleDamping`: Peek's soft body (how
+    /// far its belly trails, and the spring it jiggles on). `sag`: how much it stretches the
+    /// lower it hangs. `wobble`/`goo`: the simpler squash the other characters use.
     struct Params {
         let omega: Float, zeta: Float, amp: Float, speed: Float, wobble: Float, goo: Float, sag: Float, filmDamping: Float
+        let soft: Float, jiggle: Float, jiggleDamping: Float
     }
 
     var params: Params {
         switch self {
-        case .calm:    return Params(omega: 13, zeta: 1.0, amp: 0.55, speed: 0.8, wobble: 0, goo: 0, sag: 0, filmDamping: 0.35)
-        case .springy: return Params(omega: 15, zeta: 0.5, amp: 1.0, speed: 1.0, wobble: 0.06, goo: 0.025, sag: 0.4, filmDamping: 0.12)
-        case .gooey:   return Params(omega: 10.5, zeta: 0.3, amp: 1.3, speed: 0.92, wobble: 0.17, goo: 0.07, sag: 1, filmDamping: 0.07)
+        case .calm:    return Params(omega: 13, zeta: 1.0, amp: 0.55, speed: 0.8, wobble: 0, goo: 0, sag: 0, filmDamping: 0.35,
+                                     soft: 0, jiggle: 20, jiggleDamping: 1)
+        case .springy: return Params(omega: 15, zeta: 0.5, amp: 1.0, speed: 1.0, wobble: 0.06, goo: 0.025, sag: 0.4, filmDamping: 0.12,
+                                     soft: 0.4, jiggle: 24, jiggleDamping: 0.42)
+        case .gooey:   return Params(omega: 11, zeta: 0.45, amp: 1.3, speed: 0.92, wobble: 0.17, goo: 0.07, sag: 1, filmDamping: 0.07,
+                                     soft: 1, jiggle: 19, jiggleDamping: 0.22)
         }
     }
 }

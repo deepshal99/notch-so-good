@@ -18,25 +18,23 @@ enum DebugSnapshots {
         guard let i = args.firstIndex(of: "--snapshots"), i + 1 < args.count else { return }
         let dir = URL(fileURLWithPath: args[i + 1], isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        characterSheet(to: dir.appendingPathComponent("characters.png"))
-        finishSheet(to: dir.appendingPathComponent("finishes.png"))
-        pillSheet(to: dir.appendingPathComponent("pill.png"))
-        notchSheet(to: dir.appendingPathComponent("notch.png"))
-        if let img = render(kind: .peek, state: .work, framing: .portrait, sizePt: CGSize(width: 40, height: 40), scale: 4, t: 1.4) {
-            let ctx = canvas(img.width, img.height)
-            ctx.setFillColor(CGColor(gray: 0, alpha: 1)); ctx.fill(CGRect(x: 0, y: 0, width: img.width, height: img.height))
-            ctx.draw(img, in: CGRect(x: 0, y: 0, width: img.width, height: img.height))
-            write(ctx.makeImage(), dir.appendingPathComponent("portrait.png"))
-        }
-        badgeSheet(to: dir.appendingPathComponent("badge.png"))
-        iconMaster(to: dir.appendingPathComponent("icon-1024.png"))
-        cardSheet(to: dir.appendingPathComponent("cards.png"))
-        deckSheet(to: dir.appendingPathComponent("deck.png"))
-        groupSheet(to: dir.appendingPathComponent("groups.png"))
-        settingsSheet(to: dir.appendingPathComponent("settings.png"))
-        popoverSheet(to: dir.appendingPathComponent("popover.png"))
-        menuBarSheet(to: dir.appendingPathComponent("menubar.png"))
+        // `--only cards,pill` draws just those.
+        let only = args.firstIndex(of: "--only").flatMap { $0 + 1 < args.count ? Set(args[$0 + 1].components(separatedBy: ",")) : nil }
+        let sheets: [(String, (URL) -> Void)] = [
+            ("characters", characterSheet), ("finishes", finishSheet), ("pill", pillSheet), ("notch", notchSheet), ("portrait", portraitSheet),
+            ("badge", badgeSheet), ("icon-1024", iconMaster), ("cards", cardSheet), ("deck", deckSheet), ("groups", groupSheet),
+            ("receipts", receiptSheet), ("settings", settingsSheet), ("popover", popoverSheet), ("menubar", menuBarSheet),
+        ]
+        for (name, draw) in sheets where only?.contains(name) ?? true { draw(dir.appendingPathComponent(name + ".png")) }
         exit(0)
+    }
+
+    static func portraitSheet(to url: URL) {
+        guard let img = render(kind: .peek, state: .work, framing: .portrait, sizePt: CGSize(width: 40, height: 40), scale: 4, t: 1.4) else { return }
+        let ctx = canvas(img.width, img.height)
+        ctx.setFillColor(CGColor(gray: 0, alpha: 1)); ctx.fill(CGRect(x: 0, y: 0, width: img.width, height: img.height))
+        ctx.draw(img, in: CGRect(x: 0, y: 0, width: img.width, height: img.height))
+        write(ctx.makeImage(), url)
     }
 
     /// The menu's avatar box in the poses the menu uses, in every finish.
@@ -231,6 +229,15 @@ enum DebugSnapshots {
         write(ctx.makeImage(), url)
     }
 
+    /// A card as the sheet draws it: what's on it, the moment in the character's
+    /// pose, and what's been pressed.
+    private struct Shot {
+        let card: NotchNotification
+        var t: Double
+        let phase = NotificationPhase()
+        init(_ card: NotchNotification, _ t: Double) { self.card = card; self.t = t }
+    }
+
     /// Notification cards: the real SwiftUI view, with the character composited
     /// into the header strip where the Metal view would draw it.
     static func cardSheet(to url: URL) {
@@ -260,32 +267,55 @@ enum DebugSnapshots {
                 .init(label: "macOS", description: ""), .init(label: "iOS", description: ""), .init(label: "Web", description: ""),
             ]),
         ]
-        let tourCards: [(NotchNotification, Double)] = Tour.previewCards().map { ($0, 1.6) }
-        let cards: [(NotchNotification, Double)] = tourCards + [
-            (NotchNotification(type: .permission, message: "Push the fix branch", title: "Run command", permissionRequestId: "x", toolName: "Bash",
-                               detail: "git push origin fix/ws-reconnect", interaction: .permission(always: always)), 1.6),
-            (NotchNotification(type: .permission, message: "Clean, build and run the e2e suite", title: "Run command", permissionRequestId: "z", toolName: "Bash",
-                               detail: "git status && rm -rf ~/build dist/ && npm run build -- --mode production --sourcemap && npm run test:e2e -- --reporter=dot --bail", interaction: .permission(always: nil)), 1.6),
-            (NotchNotification(type: .permission, message: "src/session/store.ts", title: "Edit file", permissionRequestId: "y", toolName: "Edit",
-                               detail: "/Users/you/code/api/src/session/store.ts\n-   retry(after: 1.0)\n+   retry(after: backoff.next())\n+   backoff.reset(onSuccess: true)"), 1.6),
-            (NotchNotification(type: .permission, message: "Make reconnects back off", title: "Plan ready", permissionRequestId: "p", toolName: "ExitPlanMode",
-                               detail: CardText.planSummary(plan).body, interaction: .plan), 1.6),
-            (NotchNotification(type: .permission, message: questions[0].question, title: "Cache", permissionRequestId: "q", toolName: "AskUserQuestion",
-                               interaction: .question(questions)), 1.6),
-            (NotchNotification(type: .complete, message: "Fixed the reconnect race. The socket now backs off before retrying, and all 76 tests pass."), 0.45),
-            (NotchNotification(type: .complete, message: "**Done.** Saved [n06-type.png](/Users/you/code/api/.context/concepts3/n06-type.png) and `notes.md`"), 0.45),
-            (NotchNotification(type: .complete, message: "Added the backoff and its tests. Want me to remove the old retry flag too?", sessionId: "s", canReply: true), 0.45),
-            (NotchNotification(type: .general, message: "store.ts is being edited by api and web. One may undo the other.", title: NotchNotification.radarTitle), 1.2),
-            (NotchNotification(type: .general, message: "91% used · compacts soon", title: NotchNotification.contextTitle, sessionId: "s"), 1.2),
-            (NotchNotification(type: .general, message: "Under 10% of the 5-hour window left. Resets in 58m.", title: NotchNotification.limitsTitle), 1.2),
-            (NotchNotification(type: .error, message: "Run /login in Claude Code, then try again.", title: "Signed out"), 1.6),
-        ]
+        let tourCards: [Shot] = Tour.previewCards().map { Shot($0, 1.6) }
+        func ask(_ title: String, _ tool: String, _ detail: String, message: String? = nil, always: CardInteraction.AlwaysRule? = nil,
+                 facts: RequestFacts = RequestFacts(), set: (NotificationPhase) -> Void = { _ in }) -> Shot {
+            var n = NotchNotification(type: .permission, message: message ?? detail, title: title, permissionRequestId: "x-\(title)", toolName: tool,
+                                      detail: detail, interaction: .permission(always: always))
+            n.facts = facts
+            var shot = Shot(n, 1.6)
+            set(shot.phase)
+            shot.t = 1.6
+            return shot
+        }
+        let long = (1...40).map { "echo step \($0) && npm run stage:\($0)" }.joined(separator: " && \\\n  ")
+        let cards: [Shot] = [
+            ask("Claude wants to run", "Bash", "git push origin fix/ws-reconnect", message: "Push the fix branch", always: always, facts: .init(sessionLabel: "Bash(git push origin fix/ws-reconnect)")),
+            ask("Claude wants to run", "Bash", "npm test"),
+            ask("Claude wants to run", "Bash", "git status && rm -rf ~/build dist/ && npm run build -- --mode production --sourcemap && npm run test:e2e -- --reporter=dot --bail",
+                message: "Clean, build and run the e2e suite"),
+            ask("Claude wants to run", "Bash", "git push --force origin main", message: "Force-push the rebased branch") { $0.confirming = true },
+            ask("Claude wants to run", "Bash", "docker compose up -d", message: "Start the stack", facts: .init(unsandboxed: true)),
+            ask("Claude wants to run", "Bash", long, message: "Run the release script", facts: .init(cut: 5120)),
+            ask("Claude wants to edit store.ts", "Edit", "/Users/you/code/api/src/session/store.ts\n-   retry(after: 1.0)\n+   retry(after: backoff.next())\n+   backoff.reset(onSuccess: true)",
+                facts: .init(sessionLabel: "file edits")),
+            ask("Claude wants to replace package.json", "Write", "/Users/you/code/api/package.json\n+ {\n+   \"name\": \"api\",\n+   \"private\": true\n+ }", facts: .init(sessionLabel: "file edits", replacesFile: true)) { $0.noting = true },
+            ask("Claude wants to use GitHub", "mcp__github__create_issue", "owner: acme\nrepo: api\ntitle: Reconnect never backs off\nlabels: [\"bug\", \"p1\"]"),
+            ask("Claude wants to fetch docs.anthropic.com", "WebFetch", "https://docs.anthropic.com/en/docs/claude-code/hooks", always: .init(label: "WebFetch(domain:docs.anthropic.com)", destination: "localSettings"),
+                facts: .init(sessionLabel: "WebFetch(domain:docs.anthropic.com)")),
+            Shot(NotchNotification(type: .permission, message: "Make reconnects back off", title: "Plan ready", permissionRequestId: "p", toolName: "ExitPlanMode",
+                                   detail: CardText.planSummary(plan).body, interaction: .plan), 1.6),
+            Shot(NotchNotification(type: .permission, message: questions[0].question, title: "Cache", permissionRequestId: "q", toolName: "AskUserQuestion",
+                                   interaction: .question(questions)), 1.6),
+            Shot(NotchNotification(type: .permission, message: questions[0].question, title: "Cache", permissionRequestId: "q1", toolName: "AskUserQuestion",
+                                   interaction: .question([questions[0]])), 1.6),
+            Shot(NotchNotification(type: .permission, message: questions[1].question, title: "Platforms", permissionRequestId: "q2", toolName: "AskUserQuestion",
+                                   interaction: .question([questions[1]])), 1.6),
+            Shot(NotchNotification(type: .complete, message: "Fixed the reconnect race. The socket now backs off before retrying, and all 76 tests pass.", sessionId: "s"), 0.45),
+            Shot(NotchNotification(type: .complete, message: "**Done.** Saved [n06-type.png](/Users/you/code/api/.context/concepts3/n06-type.png) and `notes.md`", sessionId: "s"), 0.45),
+            Shot(NotchNotification(type: .complete, message: "Added the backoff and its tests. Want me to remove the old retry flag too?", sessionId: "s", canReply: true), 0.45),
+            Shot(NotchNotification(type: .general, message: "store.ts is being edited by api and web. One may undo the other.", title: NotchNotification.radarTitle), 1.2),
+            Shot(NotchNotification(type: .general, message: "91% used · compacts soon", title: NotchNotification.contextTitle, sessionId: "s"), 1.2),
+            Shot(NotchNotification(type: .general, message: "Under 10% of the 5-hour window left. Resets in 58m.", title: NotchNotification.limitsTitle), 1.2),
+            Shot(NotchNotification(type: .error, message: "Run /login in Claude Code, then try again.", title: "Signed out"), 1.6),
+        ] + tourCards
         let s: CGFloat = 2
         var images: [(CGImage, CGSize)] = []
-        for (n, t) in cards {
+        for shot in cards {
+            let n = shot.card, t = shot.t
             let h = notchH + NotchNotificationView.Metrics.contentHeight(for: n, panelWidth: panelW)
             let view = NotchNotificationView(notification: n, hasNotch: true, notchWidth: notchW, notchHeight: notchH, onTap: {}, onDismiss: {},
-                                             onRespond: { _ in },
+                                             onRespond: { _ in }, phase: shot.phase,
                                              session: n.title == NotchNotification.limitsTitle || n.tour != nil ? nil : session, appearImmediately: true)
                 .frame(width: panelW, height: h)
             let host = NSHostingView(rootView: view)
@@ -302,12 +332,20 @@ enum DebugSnapshots {
             ctx.fill(CGRect(x: (panelW - notchW)/2*s, y: (h - notchH)*s, width: notchW*s, height: notchH*s))
             if let img = ctx.makeImage() { images.append((img, CGSize(width: panelW*s, height: h*s))) }
         }
-        let W = Int(images.map(\.1.width).max() ?? 100) + 40
-        let H = Int(images.reduce(CGFloat(20)) { $0 + $1.1.height + 20 })
+        // Four columns, each filled top down, so every card reads at a glance.
+        let cols = 4, gap: CGFloat = 24, colW = panelW*s
+        var heights = [CGFloat](repeating: gap, count: cols), places: [CGPoint] = []
+        for (_, size) in images {
+            let c = heights.indices.min { heights[$0] < heights[$1] } ?? 0
+            places.append(CGPoint(x: gap + CGFloat(c)*(colW + gap), y: heights[c]))
+            heights[c] += size.height + gap
+        }
+        let W = Int(CGFloat(cols)*(colW + gap) + gap), H = Int(heights.max() ?? 100)
         let ctx = canvas(W, H)
         ctx.setFillColor(CGColor(red: 0.13, green: 0.15, blue: 0.22, alpha: 1)); ctx.fill(CGRect(x: 0, y: 0, width: W, height: H))
-        var y = CGFloat(H) - 20
-        for (img, size) in images { y -= size.height; ctx.draw(img, in: CGRect(x: 20, y: y, width: size.width, height: size.height)); y -= 20 }
+        for ((img, size), at) in zip(images, places) {
+            ctx.draw(img, in: CGRect(x: at.x, y: CGFloat(H) - at.y - size.height, width: size.width, height: size.height))
+        }
         write(ctx.makeImage(), url)
     }
 
@@ -332,7 +370,14 @@ enum DebugSnapshots {
                     detail: "/Users/me/notch-so-good/Remote/bridge.mjs", minutes: 8),
             session("d", "notch-so-good / lima", repo: "notch-so-good", .running, title: "Landing hero copy", tool: "Bash", detail: "npm run dev", agent: .codex, minutes: 4),
             session("e", "tist-site", repo: "tist-site", .running, title: "Case study grid", tool: "Read", detail: "src/pages/work.tsx", agent: .gemini, minutes: 19),
-        ]
+            session("f", "tist-site", repo: "tist-site", .completed, title: "Contact form copy", minutes: 41),
+        ].map { s -> NotificationManager.SessionInfo in
+            var s = s
+            if s.id == "a" { s.waitingSince = now.addingTimeInterval(-252) }
+            if s.id == "b" { s.waitingSince = now.addingTimeInterval(-64) }
+            if s.id == "f" { s.finished = .init(message: "Rewrote the form and its error states. All 12 tests pass.", at: now, canReply: true) }
+            return s
+        }
         UsageLimitsStore.shared.windows = [UsageLimitsStore.LimitWindow(label: "Session", percentLeft: 62, resetsAt: now.addingTimeInterval(2*3600 + 14*60))]
         let maxW = notchW + PillLayout.wingExpanded*2
         var images: [(CGImage, CGSize)] = []
@@ -367,6 +412,41 @@ enum DebugSnapshots {
         write(ctx.makeImage(), url)
     }
 
+    /// The line under the pill after you answer.
+    static func receiptSheet(to url: URL) {
+        let notchH: CGFloat = 37, notchW: CGFloat = 185, s: CGFloat = 2, maxW = notchW + PillLayout.wingExpanded*2
+        var session = NotificationManager.SessionInfo(id: "a", startTime: Date(), projectName: "api", status: .running)
+        session.activeToolName = "Bash"
+        let receipts: [PillDataSource.Receipt] = [
+            .init(verdict: "Allowed", detail: "npm test", sessionId: "a", agent: .claude, follows: true, gesture: .nod),
+            .init(verdict: "Denied", detail: "Use the staging database instead, and keep the old rows around for now", sessionId: "a", agent: .claude, follows: false, gesture: .shake),
+            .init(verdict: "Always allowed", detail: "store.ts", sessionId: "a", agent: .codex, follows: true, gesture: .nod),
+        ]
+        let h = notchH + PillLayout.receiptRow + 6, full = notchH + PillLayout.maxContentHeight
+        let ctx = canvas(Int(maxW*s) + 40, Int((h*s + 20)*CGFloat(receipts.count)) + 20)
+        ctx.setFillColor(CGColor(red: 0.13, green: 0.15, blue: 0.22, alpha: 1)); ctx.fill(CGRect(x: 0, y: 0, width: ctx.width, height: ctx.height))
+        for (i, receipt) in receipts.enumerated() {
+            let source = PillDataSource()
+            source.sessions = [session]
+            source.receipt = receipt
+            let view = SessionPillView(dataSource: source, notchWidth: notchW, notchHeight: notchH, onTap: { _ in }, hoverMonitor: PillHoverMonitor(), appearImmediately: true)
+                .frame(width: maxW, height: full, alignment: .top)
+            guard let base = bitmap(NSHostingView(rootView: view), size: CGSize(width: maxW, height: full), scale: s, settle: 0.7) else { continue }
+            let top = CGFloat(ctx.height) - 20 - CGFloat(i)*(h*s + 20)
+            ctx.saveGState()
+            ctx.clip(to: CGRect(x: 20, y: top - h*s, width: maxW*s, height: h*s))
+            ctx.draw(base, in: CGRect(x: 20, y: top - full*s, width: maxW*s, height: full*s))
+            if let ch = render(kind: CharacterSettings.shared.kind, state: CharacterState(session: session), framing: .pill,
+                               sizePt: CGSize(width: PillLayout.wingCollapsed, height: notchH), scale: s, t: 1.6) {
+                ctx.draw(ch, in: CGRect(x: 20 + (PillLayout.openWall + Island.contentInset - 17)*s, y: top - notchH*s, width: PillLayout.wingCollapsed*s, height: notchH*s))
+            }
+            ctx.setFillColor(CGColor(gray: 0.16, alpha: 1))
+            ctx.fill(CGRect(x: 20 + (maxW - notchW)/2*s, y: top - notchH*s, width: notchW*s, height: notchH*s))
+            ctx.restoreGState()
+        }
+        write(ctx.makeImage(), url)
+    }
+
     /// Waiting cards with others queued behind them: none, one, and several
     /// sessions across projects.
     static func deckSheet(to url: URL) {
@@ -378,7 +458,7 @@ enum DebugSnapshots {
         func entry(_ id: String, _ name: String, _ kind: String, agent: AgentSource = .claude, waited: TimeInterval) -> WaitingDeck.Entry {
             WaitingDeck.Entry(id: id, agent: agent, name: name, kind: kind, since: Date().addingTimeInterval(-waited))
         }
-        let push = NotchNotification(type: .permission, message: "Push the fix branch", title: "Run command", permissionRequestId: "x", toolName: "Bash",
+        let push = NotchNotification(type: .permission, message: "Push the fix branch", title: "Claude wants to run", permissionRequestId: "x", toolName: "Bash",
                                      detail: "git push origin fix/ws-reconnect", interaction: .permission(always: nil))
         let questions = [AgentQuestion(question: "Which cache should back the session store?", header: "Cache", multiSelect: false, options: [
             .init(label: "Redis", description: "Shared across instances; needs a server"),
@@ -427,7 +507,7 @@ enum DebugSnapshots {
         let updater = SPUStandardUpdaterController(startingUpdater: false, updaterDelegate: nil, userDriverDelegate: nil).updater
         let s: CGFloat = 2, w: CGFloat = 460
         let panes: [(AnyView, CGFloat)] = SettingsView.Tab.allCases.map { tab in
-            (AnyView(SettingsView(notificationManager: NotificationManager.shared, updater: updater, tab: tab)), SettingsView.height)
+            (AnyView(SettingsView(notificationManager: NotificationManager.shared, updater: updater, tab: tab)), 700)
         }
         var images: [(CGImage, CGSize)] = []
         for dark in [true] {
@@ -442,7 +522,7 @@ enum DebugSnapshots {
         let cols = panes.count
         let W = Int(CGFloat(cols)*(w*s + 20) + 20)
         let rowH = (images.map(\.1.height).max() ?? 100) + 20
-        let H = Int(rowH*2 + 20)
+        let H = Int(rowH*CGFloat((images.count + cols - 1)/cols) + 20)
         let ctx = canvas(W, H)
         ctx.setFillColor(CGColor(red: 0.13, green: 0.15, blue: 0.22, alpha: 1)); ctx.fill(CGRect(x: 0, y: 0, width: W, height: H))
         for (i, (img, size)) in images.enumerated() {
@@ -454,7 +534,7 @@ enum DebugSnapshots {
 
     /// The menu bar menu in dark and light, on a menu-like backdrop.
     static func popoverSheet(to url: URL) {
-        let s: CGFloat = 2, w: CGFloat = 296
+        let s: CGFloat = 2, w = MenuBarContentView.width
         let now = Date()
         UsageLimitsStore.shared.windows = [
             .init(label: "Session", percentLeft: 60, resetsAt: now.addingTimeInterval(113*60)),
@@ -467,20 +547,24 @@ enum DebugSnapshots {
         a.taskTitle = "Polish the menu bar menu"
         a.activeToolName = nil
         var b = NotificationManager.SessionInfo(id: "p2", startTime: now.addingTimeInterval(-312), projectName: "api", status: .needsPermission)
-        NotificationManager.shared.activeSessions = [a, b]
+        b.waitingSince = now.addingTimeInterval(-95)
+        var c = NotificationManager.SessionInfo(id: "p3", startTime: now.addingTimeInterval(-900), projectName: "site", status: .completed)
+        c.taskTitle = "Contact form copy"
+        c.finished = .init(message: "Rewrote the form and its error states.", at: now, canReply: true)
+        NotificationManager.shared.activeSessions = [a, b, c]
         defer { NotificationManager.shared.activeSessions = [] }
         var images: [(CGImage, CGFloat)] = []
         for dark in [true, false] {
             let appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
-            let host = NSHostingView(rootView: MenuBarContentView(notificationManager: NotificationManager.shared)
+            let host = NSHostingView(rootView: MenuBarContentView(notificationManager: NotificationManager.shared, appeared: true)
                 .background(dark ? Color(white: 0.17) : Color(white: 0.6)))
             host.appearance = appearance
             let h = host.fittingSize.height
             guard let img = bitmap(host, size: CGSize(width: w, height: h), scale: s, settle: 0.5, appearance: appearance) else { continue }
             let ctx = canvas(Int(w*s), Int(h*s))
             ctx.draw(img, in: CGRect(x: 0, y: 0, width: w*s, height: h*s))
-            if let ch = render(kind: CharacterSettings.shared.kind, state: .work, framing: .portrait, sizePt: CGSize(width: 32, height: 32), scale: s, t: 1.4) {
-                let rect = CGRect(x: 14*s, y: (h - 5 - 7 - 32)*s, width: 32*s, height: 32*s)
+            if let ch = render(kind: CharacterSettings.shared.kind, state: .work, framing: .badge, sizePt: CGSize(width: 44, height: 44), scale: s, t: 1.4) {
+                let rect = CGRect(x: 16*s, y: (h - 16 - 44)*s, width: 44*s, height: 44*s)
                 ctx.saveGState()
                 ctx.addPath(CGPath(roundedRect: rect.insetBy(dx: 2, dy: 2), cornerWidth: 14, cornerHeight: 14, transform: nil)); ctx.clip()
                 ctx.draw(ch, in: rect)

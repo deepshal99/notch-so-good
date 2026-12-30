@@ -2,7 +2,7 @@ import SwiftUI
 
 /// The language of the app's own windows (the menu bar panel and Settings):
 /// the island's, carried onto a surface. Near-black, soft cards with a hairline
-/// edge, an icon column, white-pill controls and a soft-blue switch. Always
+/// edge, white controls and no colour but Peek's. Always
 /// dark, whatever the system appearance, so it never reads as a different app.
 enum Panel {
     // The island's own materials: pure black, and its inner-card surface.
@@ -12,7 +12,6 @@ enum Panel {
     static let separator = Color.white.opacity(0.07)
     static let cardRadius: CGFloat = Island.cardRadius
     static let rowPadding: CGFloat = 14
-    static let iconColumn: CGFloat = 22
 
     static let title = Island.body.weight(.medium)
     static let subtitle = Island.detail
@@ -21,9 +20,6 @@ enum Panel {
     static let primary = Color.white.opacity(0.94)
     static let secondary = Color.white.opacity(0.55)
     static let tertiary = Color.white.opacity(0.36)
-    static let icon = Color.white.opacity(0.6)
-    /// The switch and selection colour: the island's working blue.
-    static let accent = Color(hex: "7DB8FF")
 }
 
 // MARK: - Structure
@@ -70,28 +66,24 @@ struct PanelCard<Content: View>: View {
     }
 }
 
-/// Hairline between rows, aligned with the row text (past the icon column).
+/// Hairline between rows, aligned with the row text.
 struct PanelDivider: View {
-    var inset: CGFloat = Panel.rowPadding + Panel.iconColumn + 12
+    var inset: CGFloat = Panel.rowPadding
 
     var body: some View {
         Rectangle().fill(Panel.separator).frame(height: 1).padding(.leading, inset)
     }
 }
 
-/// Icon, title and a line of explanation; the control sits on the right.
+/// A title, a line of explanation when the title isn't enough, and the control
+/// on the right.
 struct PanelRow<Trailing: View>: View {
-    let icon: String
     let title: String
     var subtitle: String? = nil
     @ViewBuilder var trailing: Trailing
 
     var body: some View {
         HStack(alignment: .center, spacing: 12) {
-            Image(systemName: icon)
-                .font(.system(size: 14, weight: .medium))
-                .foregroundColor(Panel.icon)
-                .frame(width: Panel.iconColumn)
             VStack(alignment: .leading, spacing: 3) {
                 Text(title)
                     .font(Panel.title)
@@ -107,20 +99,21 @@ struct PanelRow<Trailing: View>: View {
             trailing
         }
         .padding(.horizontal, Panel.rowPadding)
-        .padding(.vertical, 13)
+        .padding(.vertical, 12)
+        .frame(minHeight: 46)
         .accessibilityElement(children: .combine)
     }
 }
 
 extension PanelRow where Trailing == EmptyView {
-    init(icon: String, title: String, subtitle: String? = nil) {
-        self.init(icon: icon, title: title, subtitle: subtitle) { EmptyView() }
+    init(title: String, subtitle: String? = nil) {
+        self.init(title: title, subtitle: subtitle) { EmptyView() }
     }
 }
 
 // MARK: - Controls
 
-/// The switch: soft blue when on, a quiet track when off.
+/// The switch: white when on, like every other "yes" here; a quiet track when off.
 struct PanelToggleStyle: ToggleStyle {
     func makeBody(configuration: Configuration) -> some View {
         Button {
@@ -128,11 +121,10 @@ struct PanelToggleStyle: ToggleStyle {
         } label: {
             ZStack(alignment: configuration.isOn ? .trailing : .leading) {
                 Capsule()
-                    .fill(configuration.isOn ? Panel.accent : Color.white.opacity(0.14))
+                    .fill(Color.white.opacity(configuration.isOn ? 0.94 : 0.14))
                     .frame(width: 38, height: 22)
                 Circle()
-                    .fill(Color.white)
-                    .shadow(color: .black.opacity(0.25), radius: 1.5, y: 1)
+                    .fill(configuration.isOn ? Color.black : Color.white.opacity(0.7))
                     .frame(width: 18, height: 18)
                     .padding(2)
             }
@@ -147,6 +139,8 @@ struct PanelToggleStyle: ToggleStyle {
 struct PanelSegmented<Value: Hashable>: View {
     let options: [(Value, String)]
     @Binding var selection: Value
+    /// Share the full width equally (tabs), rather than hug the labels.
+    var fills = false
     @Namespace private var pill
 
     var body: some View {
@@ -160,6 +154,7 @@ struct PanelSegmented<Value: Hashable>: View {
                         .font(Island.meta.weight(selected ? .semibold : .medium))
                         .foregroundColor(selected ? .black : Panel.secondary)
                         .padding(.horizontal, 12)
+                        .frame(maxWidth: fills ? .infinity : nil)
                         .frame(height: 26)
                         .background {
                             if selected {
@@ -177,11 +172,11 @@ struct PanelSegmented<Value: Hashable>: View {
     }
 }
 
-/// Capsule buttons: outline for actions, white for the one that matters,
+/// Capsule buttons: a quiet fill for actions, as on the cards, white for the one that matters,
 /// quiet (text until hovered) for secondary ones.
 struct PanelButtonStyle: ButtonStyle {
-    enum Kind { case outline, primary, quiet }
-    var kind: Kind = .outline
+    enum Kind { case secondary, primary, quiet }
+    var kind: Kind = .secondary
     @State private var hovered = false
 
     func makeBody(configuration: Configuration) -> some View {
@@ -192,9 +187,8 @@ struct PanelButtonStyle: ButtonStyle {
             .frame(height: 30)
             .background(
                 Capsule().fill(kind == .primary ? Color.white.opacity(hovered ? 1 : 0.94)
-                               : Color.white.opacity(hovered ? 0.08 : 0))
+                               : (kind == .quiet ? Color.white.opacity(hovered ? 0.08 : 0) : (hovered ? Island.controlHover : Island.control)))
             )
-            .overlay(Capsule().strokeBorder(Color.white.opacity(kind == .outline ? 0.16 : 0), lineWidth: 1))
             .scaleEffect(configuration.isPressed ? 0.96 : 1)
             .animation(Island.press, value: configuration.isPressed)
             .onHover { hovered = $0 }

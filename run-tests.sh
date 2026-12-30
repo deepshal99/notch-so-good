@@ -1,91 +1,77 @@
 #!/bin/bash
-# Runs every automated check in the project.
-#   bash run-tests.sh
-set -e
-set -o pipefail  # a failing test binary must fail its step, not be hidden by `tail`
+# Runs every automated check in the project, a few at a time.
+#   bash run-tests.sh            everything
+#   bash run-tests.sh --no-app   without the app itself (it needs a screen)
+set -uo pipefail
 cd "$(dirname "$0")"
 
-BOLD='\033[1m'; GREEN='\033[0;32m'; RED='\033[0;31m'; RESET='\033[0m'
+BOLD='\033[1m'; GREEN='\033[0;32m'; RED='\033[0;31m'; DIM='\033[2m'; RESET='\033[0m'
+OUT=$(mktemp -d)
+trap 'rm -rf "$OUT"' EXIT
+names=(); jobs_at_once=4
+
+# A check: its output is kept and shown in order, its result in <name>.status.
+start() {
+    local name="$1"; shift
+    names+=("$name")
+    while [ "$(jobs -rp | wc -l)" -ge "$jobs_at_once" ]; do sleep 0.1; done
+    ( "$@" > "$OUT/$name.log" 2>&1; echo $? > "$OUT/$name.status" ) &
+}
+
+# A Swift test: compiled with just the files it needs, then run.
+swift_test() {
+    local name="$1"; shift
+    swiftc -O -suppress-warnings "$@" "Tests/$name/main.swift" -o "$OUT/$name.bin" && "$OUT/$name.bin"
+}
+
+release_build() {
+    local log; log=$(swift build -c release 2>&1) || { grep -E "error:" <<< "$log" || tail -20 <<< "$log"; return 1; }
+    if grep -E "error:|warning:" <<< "$log"; then return 1; fi
+    echo "  builds clean"
+}
+
+shell_syntax() { for f in *.sh HookInstaller/*.sh; do bash -n "$f" || return 1; done; echo "  all scripts parse"; }
+
+U=NotchSoGood/Utilities; M=NotchSoGood/Models; S=NotchSoGood/Services; C=NotchSoGood/Character
+NOTE="$M/NotchNotification.swift $M/NotificationType.swift $M/AgentRequest.swift $M/RequestCaution.swift $U/ColorHex.swift $U/PlainText.swift $U/RequestTitle.swift $U/CommandRisk.swift"
+
+start "Release build" release_build
+start "Elapsed time" swift_test ElapsedFormatterTests $U/ElapsedFormatter.swift
+start "Focus targeting" swift_test FocusTargetingTests $U/ProcessTree.swift $U/WindowMatcher.swift
+start "Usage limits" swift_test UsageLimitsTests $S/UsageLimitsParser.swift
+start "Displays" swift_test DisplayTests $U/DisplayRouter.swift $U/NotchGeometry.swift $U/ProcessTree.swift $NOTE
+start "Command risk" swift_test CommandRiskTests $U/CommandRisk.swift
+start "Requests" swift_test RequestTests $U/RequestTitle.swift $U/ProjectFile.swift
+start "Character" swift_test CharacterEngineTests $C/CharacterModel.swift $C/CharacterEngine.swift $C/CharacterStateMapping.swift $M/StopFailure.swift $NOTE
+start "Usage forecast" swift_test UsageForecastTests $U/UsageForecast.swift
+start "Task titles" swift_test TaskTitleTests $U/TaskTitle.swift
+start "Plain text" swift_test PlainTextTests $U/PlainText.swift
+start "Scripts" shell_syntax
+start "Hook bridge" python3 HookInstaller/test_hook.py
+start "Hook installers" python3 HookInstaller/test_agent_hooks.py
+wait
+
+if [ "${1:-}" != "--no-app" ]; then
+    # The real app with the real hooks, on a private socket and with see-through
+    # windows: an installed copy keeps running.
+    if swift build > "$OUT/debug.log" 2>&1; then
+        for group in Approvals "Titles PlansAndQuestions Settings" "Finishing RunningOut Spaces"; do
+            start "App ($(tr ' ' ',' <<< "$group"))" python3 HookInstaller/test_app.py $group
+        done
+        wait
+    else
+        names+=("App"); cp "$OUT/debug.log" "$OUT/App.log"; echo 1 > "$OUT/App.status"
+    fi
+fi
+
 fail=0
-
-echo -e "\n${BOLD}1/11  Release build${RESET}"
-build_status=0
-build_log=$(swift build -c release 2>&1) || build_status=$?
-if [ "$build_status" -ne 0 ] || grep -E "error:|warning:" <<< "$build_log"; then
-    echo -e "  ${RED}build produced errors/warnings${RESET}"; fail=1
-else
-    echo -e "  ${GREEN}✓${RESET} builds clean"
-fi
-
-echo -e "\n${BOLD}2/11  Elapsed-time formatting${RESET}"
-TMP=$(mktemp -d)
-swiftc -O NotchSoGood/Utilities/ElapsedFormatter.swift Tests/ElapsedFormatterTests/main.swift -o "$TMP/fmt"
-"$TMP/fmt" || fail=1
-rm -rf "$TMP"
-
-echo -e "\n${BOLD}3/11  Focus targeting (process ancestry + window matching)${RESET}"
-TMP=$(mktemp -d)
-swiftc -O NotchSoGood/Utilities/ProcessTree.swift NotchSoGood/Utilities/WindowMatcher.swift \
-    Tests/FocusTargetingTests/main.swift -o "$TMP/focus"
-"$TMP/focus" || fail=1
-rm -rf "$TMP"
-
-echo -e "\n${BOLD}4/11  Usage-limit parsing (recorded API response)${RESET}"
-TMP=$(mktemp -d)
-swiftc -O NotchSoGood/Services/UsageLimitsParser.swift Tests/UsageLimitsTests/main.swift -o "$TMP/limits"
-"$TMP/limits" | tail -3 || fail=1
-rm -rf "$TMP"
-
-echo -e "\n${BOLD}5/11  Multi-display routing${RESET}"
-TMP=$(mktemp -d)
-swiftc -O NotchSoGood/Utilities/DisplayRouter.swift NotchSoGood/Utilities/NotchGeometry.swift \
-  NotchSoGood/Utilities/ProcessTree.swift NotchSoGood/Models/NotchNotification.swift NotchSoGood/Utilities/PlainText.swift \
-  NotchSoGood/Models/NotificationType.swift NotchSoGood/Models/AgentRequest.swift NotchSoGood/Utilities/ColorHex.swift \
-  Tests/DisplayTests/main.swift -o "$TMP/display"
-"$TMP/display" | tail -3 || fail=1
-rm -rf "$TMP"
-
-echo -e "\n${BOLD}6/11  Destructive-command hints${RESET}"
-TMP=$(mktemp -d)
-swiftc -O NotchSoGood/Utilities/CommandRisk.swift Tests/CommandRiskTests/main.swift -o "$TMP/risk"
-"$TMP/risk" | tail -3 || fail=1
-rm -rf "$TMP"
-
-echo -e "\n${BOLD}7/11  Character engine${RESET}"
-TMP=$(mktemp -d)
-swiftc -O NotchSoGood/Character/CharacterModel.swift NotchSoGood/Character/CharacterEngine.swift \
-  NotchSoGood/Character/CharacterStateMapping.swift NotchSoGood/Models/NotchNotification.swift \
-  NotchSoGood/Models/NotificationType.swift NotchSoGood/Models/StopFailure.swift NotchSoGood/Models/AgentRequest.swift NotchSoGood/Utilities/ColorHex.swift NotchSoGood/Utilities/PlainText.swift \
-  Tests/CharacterEngineTests/main.swift -o "$TMP/character"
-"$TMP/character" | tail -7 || fail=1
-rm -rf "$TMP"
-
-echo -e "\n${BOLD}8/11  Usage forecast${RESET}"
-TMP=$(mktemp -d)
-swiftc -O NotchSoGood/Utilities/UsageForecast.swift Tests/UsageForecastTests/main.swift -o "$TMP/forecast"
-"$TMP/forecast" | tail -3 || fail=1
-rm -rf "$TMP"
-
-echo -e "\n${BOLD}9/11 Task titles${RESET}"
-TMP=$(mktemp -d)
-swiftc -O NotchSoGood/Utilities/TaskTitle.swift Tests/TaskTitleTests/main.swift -o "$TMP/titles"
-"$TMP/titles" | tail -1 || fail=1
-rm -rf "$TMP"
-
-echo -e "\n${BOLD}10/11 Plain text from markdown${RESET}"
-TMP=$(mktemp -d)
-swiftc -O NotchSoGood/Utilities/PlainText.swift Tests/PlainTextTests/main.swift -o "$TMP/plain"
-"$TMP/plain" | tail -1 || fail=1
-rm -rf "$TMP"
-
-echo -e "\n${BOLD}11/11 Hook bridge${RESET}"
-python3 HookInstaller/test_hook.py 2>&1 | tail -4 || fail=1
-
+for name in "${names[@]}"; do
+    if [ "$(cat "$OUT/$name.status" 2>/dev/null)" = 0 ]; then
+        echo -e "${GREEN}✓${RESET} ${BOLD}$name${RESET} ${DIM}$(grep -v '^$' "$OUT/$name.log" | grep -v '^OK$' | tail -1 | sed 's/^ *//')${RESET}"
+    else
+        fail=1
+        echo -e "${RED}✗ ${BOLD}$name${RESET}"; tail -60 "$OUT/$name.log" | sed 's/^/    /'
+    fi
+done
 echo ""
-if [ "$fail" -eq 0 ]; then
-    echo -e "${GREEN}${BOLD}All checks passed.${RESET}"
-    echo -e "For the end-to-end UI checks, launch the app then run:"
-    echo -e "  python3 HookInstaller/integration_test.py --shots /tmp/nsg-shots"
-else
-    echo -e "${RED}${BOLD}Some checks failed.${RESET}"; exit 1
-fi
+[ "$fail" -eq 0 ] && echo -e "${GREEN}${BOLD}All checks passed.${RESET}" || { echo -e "${RED}${BOLD}Some checks failed.${RESET}"; exit 1; }

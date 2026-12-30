@@ -10,12 +10,12 @@ Notch So Good is a free, open-source macOS menu bar app for developers who run A
 
 - Session pill: Dynamic Island-style pill with Peek, a usage ring, and a per-session list on hover (each session has its own colour, task name and timer)
 - Peek has idle life (breathing, blinks, glances) and reacts to state: working, thinking, needs you, done, error
-- Permission approvals from the notch: the exact command, Allow / Always allow / Deny, global hotkeys Ctrl-Opt-A / Ctrl-Opt-D. It only approves after a click; everything else is left to the agent's own permission rules, and chained shell commands never ride on an allow rule
-- Permission-mode aware: no prompt in bypass, auto or plan mode
+- Permission approvals from the notch: the exact command, Allow / Deny, this session, always in this project, or deny with a note; shortcuts Ctrl-Opt-A / Ctrl-Opt-D (hold Ctrl-Opt to see them all). Works over full-screen apps. It only approves after a click; everything else is left to the agent's own permission rules, and chained shell commands never ride on an allow rule
+- A card appears only when the agent itself would ask
 - Usage: 5-hour and weekly limits for Claude Code and Codex, reset times, pace forecast, heads-ups at 80% and 95%
 - Task names taken from your prompt, session identity colours, jump to the right terminal tab and display
 - Six finishes for Peek, most in a few colours: Neon, Obsidian, Porcelain, Gold, Balloon, Gummy
-- Light on resources: frames that would not change are not drawn; idles at a couple of percent of one core
+- Light on resources: frames that would not change are not drawn; a few percent of one core while agents work, none when they don't
 - Launch at login, auto-update notices via Sparkle
 
 ## Install
@@ -29,15 +29,18 @@ Or: curl -fsSL https://raw.githubusercontent.com/deepshal99/notch-so-good/main/g
 ## Requirements
 
 - macOS 14+ (Sonoma or later)
-- Claude Code or OpenAI Codex CLI
+- Claude Code or OpenAI Codex CLI (Gemini CLI in beta)
+- Python 3, which comes with Apple's free Command Line Tools (the app offers to install them)
 - A MacBook with a notch is best; works without one too
 
 ## How it works
 
-Claude Code / Codex hooks run a small Python bridge (~/.notchsogood/hook.py) that sends events over a local Unix domain socket (/tmp/notchsogood-<uid>.sock, owner-only) the app listens on. Every event carries the agent's live permission_mode. Approvals come from the agents' own permission hooks, so a card appears only when the agent would ask; the hook waits for your click. Usage limits are read from your own local logins (Claude Code's OAuth credentials in the Keychain, Codex CLI's ~/.codex/auth.json). No server, no accounts, nothing leaves your Mac.
+Claude Code / Codex hooks run a small Python bridge (~/.notchsogood/hook.py) that sends events over a local Unix domain socket (/tmp/notchsogood-<uid>.sock, owner-only) the app listens on. Every event carries the agent's live permission_mode. Approvals come from the agents' own permission hooks, so a card appears only when the agent would ask; the hook waits for your click. Usage limits are read from your own local logins (Claude Code's OAuth credentials in the Keychain, Codex CLI's ~/.codex/auth.json). No server and no account of ours: your code, prompts and commands stay on your Mac. The app contacts Anthropic and OpenAI for your remaining usage, GitHub for updates, and Aptabase for anonymous counts you can turn off. Details: https://notchsogood.com/privacy
 
 ## Links
 
+- Website: https://notchsogood.com
+- Changelog: https://notchsogood.com/changelog
 - GitHub: https://github.com/deepshal99/notch-so-good
 - npm: https://www.npmjs.com/package/notch-so-good
 - Homebrew tap: https://github.com/deepshal99/homebrew-tap

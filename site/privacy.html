@@ -1,0 +1,63 @@
+<!doctype html>
+<!-- made by site/dev/pages.py: edit that, not this -->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Privacy · Notch So Good</title>
+  <meta name="description" content="What Notch So Good reads, what it sends, and how to turn it off.">
+  <link rel="canonical" href="https://notchsogood.com/privacy">
+  <meta property="og:title" content="Privacy · Notch So Good">
+  <meta property="og:description" content="What Notch So Good reads, what it sends, and how to turn it off.">
+  <meta property="og:image" content="https://notchsogood.com/og.png">
+  <meta property="og:url" content="https://notchsogood.com/privacy">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="theme-color" content="#FFFFFF">
+  <link rel="icon" href="/favicon.ico?v=2" sizes="any">
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=2">
+  <link rel="stylesheet" href="/styles.css">
+  <link rel="stylesheet" href="/page.css">
+</head>
+<body>
+  <div class="world" id="world" aria-hidden="true"><i></i><i></i></div>
+  <div class="bezel" aria-hidden="true"><i class="tl"></i><i class="tr"></i></div>
+  <div class="veil"></div>
+  <div class="stage" aria-hidden="true"><canvas id="pagePeek"></canvas><div id="island"></div></div>
+  <header class="bar">
+    <a class="brand" href="/"><svg class="mark" viewBox="0 0 32 32" aria-hidden="true"><rect x="3" y="5" width="26" height="23" rx="9"/><rect x="10.5" y="11.5" width="3.4" height="9" rx="1.7" fill="#fff"/><rect x="18.1" y="11.5" width="3.4" height="9" rx="1.7" fill="#fff"/></svg>Notch So Good</a>
+    <nav><a class="btn dark sm" href="https://github.com/deepshal99/notch-so-good/releases/latest">Download</a></nav>
+  </header>
+  <main class="page">
+    <h1>Privacy</h1>
+    <p class="lede">Your code, your prompts and your commands stay on your Mac. Here is everything else.</p>
+    <section>
+      <h2>What it reads</h2>
+      <p>Your agents tell the app what they’re doing through hooks, over a private connection on your Mac that only your user account can open. The app shows it in the notch and forgets it when the session ends. The one thing it keeps, on your Mac, is how often you allow the same command, so it can suggest a rule.</p>
+      <p>To show how much usage you have left, it uses the logins Claude Code and Codex already keep on your Mac. It asks Anthropic and OpenAI directly, and nobody else sees the answer. Switch an agent off in Settings and it stops asking about that one.</p>
+    </section>
+    <section>
+      <h2>What it sends</h2>
+      <ul>
+        <li><b>Usage checks</b> to Anthropic and OpenAI, as above.</li>
+        <li><b>Update checks</b> to GitHub, where new versions live.</li>
+        <li><b>Anonymous counts</b> to Aptabase: installed, open today, used with an agent today (and which agent), a card answered (allow, deny, plan, answer or reply), restarted into an update.</li>
+      </ul>
+      <p>The counts carry the app version, the macOS version and your language. No name, no ID for you or your Mac, no file names, no prompts, no commands. Turn them off in Settings, under About.</p>
+    </section>
+    <section>
+      <h2>This website</h2>
+      <p>No cookies and no trackers. The Peek you pick is remembered in your own browser.</p>
+    </section>
+    <section>
+      <h2>Check for yourself</h2>
+      <p>The app is open source. The counts are all in <a href="https://github.com/deepshal99/notch-so-good/blob/main/NotchSoGood/Services/Telemetry.swift">one file</a>, and the usage checks in <a href="https://github.com/deepshal99/notch-so-good/blob/main/NotchSoGood/Services/UsageLimitsStore.swift">another</a>. Questions: <a href="mailto:hello@notchsogood.com">hello@notchsogood.com</a>.</p>
+    </section>
+
+    <footer class="foot">
+      <span class="left"><svg class="mark" viewBox="0 0 32 32" aria-hidden="true"><rect x="3" y="5" width="26" height="23" rx="9"/><rect x="10.5" y="11.5" width="3.4" height="9" rx="1.7" fill="#fff"/><rect x="18.1" y="11.5" width="3.4" height="9" rx="1.7" fill="#fff"/></svg><span>Made by <a href="https://github.com/deepshal99">deepshal99</a>. MIT licensed.</span></span>
+      <nav><a href="/">Home</a><a href="/changelog">Changelog</a><a href="/privacy">Privacy</a><a href="https://github.com/deepshal99/notch-so-good">GitHub</a></nav>
+    </footer>
+  </main>
+  <script type="module" src="/page.js"></script>
+</body>
+</html>

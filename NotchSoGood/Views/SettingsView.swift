@@ -20,14 +20,6 @@ struct SettingsView: View {
             case .about: return "About"
             }
         }
-        var icon: String {
-            switch self {
-            case .general: return "gearshape.fill"
-            case .alerts: return "bell.fill"
-            case .character: return "face.smiling.inverse"
-            case .about: return "info.circle.fill"
-            }
-        }
     }
 
     @State private var tab: Tab
@@ -40,26 +32,54 @@ struct SettingsView: View {
     }
 
     static let width: CGFloat = 460
-    static let height: CGFloat = 640
+
+    /// The tallest the window may get, and what it needs now: it's exactly as
+    /// tall as the tab showing, and scrolls only on a screen too short for it.
+    var maxHeight: CGFloat = .infinity
+    var onHeight: (CGFloat) -> Void = { _ in }
+    @State private var paneHeight: CGFloat = 0
+    @State private var topHeight: CGFloat = 0
 
     var body: some View {
         VStack(spacing: 0) {
-            header
-            Rectangle().fill(Panel.separator).frame(height: 1)
-            tabBar
-            Rectangle().fill(Panel.separator).frame(height: 1)
-            // Scroll only when a pane outgrows the window; otherwise there's no
-            // scroller track to draw at all.
-            ViewThatFits(in: .vertical) {
-                pane
-                ScrollView(.vertical) { pane }.scrollIndicators(.never)
+            VStack(spacing: 0) {
+                header
+                PanelSegmented(options: Tab.allCases.map { ($0, $0.title) }, selection: $tab, fills: true)
+                    .padding(.horizontal, 20)
             }
-            Spacer(minLength: 0)
+            .background(measure($topHeight))
+            ScrollView(.vertical) {
+                pane.fixedSize(horizontal: false, vertical: true).background(measure($paneHeight))
+            }
+            .scrollIndicators(.never)
+            .scrollDisabled(topHeight + paneHeight <= maxHeight)
         }
         .frame(width: Self.width)
+        .frame(maxHeight: .infinity, alignment: .top)
         .background(Panel.background)
         .environment(\.colorScheme, .dark)
         .toggleStyle(PanelToggleStyle())
+        .onChange(of: topHeight + paneHeight) { _, height in
+            if topHeight > 0, paneHeight > 0 { onHeight(min(height, maxHeight)) }
+        }
+        #if DEBUG
+        .onReceive(NotificationCenter.default.publisher(for: Self.showTab)) { note in
+            if let wanted = (note.object as? String).flatMap(Tab.init) { tab = wanted }
+        }
+        #endif
+    }
+
+    #if DEBUG
+    /// The state check turns the tabs with this.
+    static let showTab = Notification.Name("SettingsView.showTab")
+    #endif
+
+    private func measure(_ height: Binding<CGFloat>) -> some View {
+        GeometryReader { geo in
+            Color.clear
+                .onAppear { height.wrappedValue = geo.size.height }
+                .onChange(of: geo.size.height) { _, now in height.wrappedValue = now }
+        }
     }
 
     private var pane: some View {
@@ -87,43 +107,12 @@ struct SettingsView: View {
             }
             Spacer()
             Button("Done", action: onDone)
-                .buttonStyle(PanelButtonStyle(kind: .outline))
+                .buttonStyle(PanelButtonStyle(kind: .secondary))
                 .keyboardShortcut(.cancelAction)
         }
         .padding(.horizontal, 20)
         .padding(.top, 20)
         .padding(.bottom, 16)
-    }
-
-    private var tabBar: some View {
-        HStack(spacing: 4) {
-            ForEach(Tab.allCases) { item in
-                let selected = item == tab
-                Button {
-                    withAnimation(Island.press) { tab = item }
-                } label: {
-                    VStack(spacing: 5) {
-                        Image(systemName: item.icon)
-                            .font(.system(size: 16, weight: .medium))
-                        Text(item.title)
-                            .font(Island.meta)
-                    }
-                    .foregroundColor(selected ? Panel.primary : Panel.secondary)
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 52)
-                    .background(
-                        RoundedRectangle(cornerRadius: 11, style: .continuous)
-                            .fill(Color.white.opacity(selected ? 0.08 : 0))
-                    )
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(item.title)
-                .accessibilityAddTraits(selected ? .isSelected : [])
-            }
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 8)
     }
 }
 
@@ -135,37 +124,34 @@ private struct GeneralPane: View {
     private enum HookState { case idle, working, done, failed
         var label: String {
             switch self {
-            case .idle: return "Reinstall"
-            case .working: return "Installing…"
-            case .done: return "Reinstalled"
+            case .idle: return "Reconnect"
+            case .working: return "Connecting…"
+            case .done: return "Connected"
             case .failed: return "Failed, retry"
             }
         }
     }
     @State private var hookState = HookState.idle
+    @ObservedObject private var character = CharacterSettings.shared
+    private var characterName: String { character.kind.displayName }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 22) {
-            PanelSection("In the notch") {
-                PanelRow(icon: "capsule.fill", title: "Session pill",
-                         subtitle: "Your character and the 5-hour ring beside the notch while agents work.") {
+            PanelSection {
+                PanelRow(title: "Show \(characterName) while agents work") {
                     Toggle("", isOn: $notificationManager.showSessionPill).labelsHidden()
                 }
                 PanelDivider()
-                PanelRow(icon: "display.2", title: "Follow the active display",
-                         subtitle: "Show up on the screen your terminal is on.") {
+                PanelRow(title: "Follow me between displays") {
                     Toggle("", isOn: $notificationManager.followActiveDisplay).labelsHidden()
                 }
                 PanelDivider()
-                PanelRow(icon: "eye.slash", title: "Hide from screen sharing",
-                         subtitle: "Keeps the notch out of screen shares, recordings and screenshots.") {
+                PanelRow(title: "Hide from screen sharing") {
                     Toggle("", isOn: $notificationManager.hideFromCapture).labelsHidden()
                 }
-            }
-
-            PanelSection("General") {
-                PanelRow(icon: "play.circle.fill", title: "Open at login",
-                         subtitle: "Start Notch So Good when you log in.") {
+                .help("Recordings and screenshots too")
+                PanelDivider()
+                PanelRow(title: "Open at login") {
                     Toggle("", isOn: Binding(
                         get: { launchAtLogin },
                         set: { enable in
@@ -176,20 +162,22 @@ private struct GeneralPane: View {
                         }
                     )).labelsHidden()
                 }
-                PanelDivider()
-                PanelRow(icon: "link", title: "Agent hooks",
-                         subtitle: "Connects Claude Code and Codex. Reinstall if cards stop appearing.") {
+            }
+
+            PanelSection("Agents") {
+                ForEach(AgentLink.allCases.filter { $0 == .claude || $0.isHere }) { agent in
+                    PanelRow(title: agent.name, subtitle: agent == .gemini ? "Watches only. Approve in the terminal." : nil) {
+                        Toggle("", isOn: Binding(get: { agent.isOn }, set: { notificationManager.setAgent(agent, on: $0) })).labelsHidden()
+                    }
+                    PanelDivider()
+                }
+                PanelRow(title: "Cards not showing up?") {
                     Button(hookState.label) {
                         hookState = .working
                         notificationManager.installHooks { ok in hookState = ok ? .done : .failed }
                     }
-                    .buttonStyle(PanelButtonStyle(kind: hookState == .done ? .quiet : .outline))
+                    .buttonStyle(PanelButtonStyle(kind: hookState == .done ? .quiet : .secondary))
                     .disabled(hookState == .working || hookState == .done)
-                }
-                PanelDivider()
-                PanelRow(icon: "sparkles", title: "Practice run", subtitle: "30 seconds in the notch.") {
-                    Button("Start") { Tour.shared.start() }
-                        .buttonStyle(PanelButtonStyle(kind: .outline))
                 }
             }
         }
@@ -205,59 +193,34 @@ private struct AlertsPane: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 22) {
             PanelSection("Show a card when") {
-                PanelRow(icon: "checkmark.circle.fill", title: "A task finishes") {
-                    Toggle("", isOn: $notificationManager.showOnComplete).labelsHidden()
+                PanelRow(title: "An agent needs permission", subtitle: "Off, it asks in the terminal as usual.") {
+                    Toggle("", isOn: $notificationManager.showOnPermission).labelsHidden()
                 }
                 PanelDivider()
-                PanelRow(icon: "questionmark.bubble.fill", title: "An agent asks you something") {
+                PanelRow(title: "An agent asks a question") {
                     Toggle("", isOn: $notificationManager.showOnQuestion).labelsHidden()
                 }
                 PanelDivider()
-                PanelRow(icon: "lock.shield.fill", title: "A tool needs permission",
-                         subtitle: "Allow or deny from the notch. When off, Claude Code asks in the terminal as usual.") {
-                    Toggle("", isOn: $notificationManager.showOnPermission).labelsHidden()
+                PanelRow(title: "An agent finishes") {
+                    Toggle("", isOn: $notificationManager.showOnComplete).labelsHidden()
                 }
             }
 
-            PanelSection("Shortcuts") {
-                VStack(alignment: .leading, spacing: 12) {
-                    HStack(spacing: 8) {
-                        KeyCaps(keys: ["⌃", "⌥"])
-                        Text("plus a key, from any app, while a card is up")
-                            .font(Panel.subtitle).foregroundColor(Panel.secondary)
-                    }
-                    Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 10) {
-                        GridRow { shortcut("A", "Allow"); shortcut("D", "Deny") }
-                        GridRow { shortcut("S", "Allow for this session"); shortcut("1–6", "Pick an option") }
-                        GridRow { shortcut("R", "Reply, or type an answer"); shortcut("N", "Next waiting card") }
-                        GridRow { shortcut("O", "Open where it's running"); Color.clear.frame(height: 1) }
-                    }
+            PanelSection("Manners") {
+                PanelRow(title: "Stay quiet if I'm already looking", subtitle: "No finished card for the window in front of me.") {
+                    Toggle("", isOn: $notificationManager.quietWhenWatching).labelsHidden()
                 }
-                .padding(.horizontal, Panel.rowPadding)
-                .padding(.vertical, 13)
-            }
-
-            PanelSection("Reminders") {
-                PanelRow(icon: "bell.badge.fill", title: "Nudge when a session waits",
-                         subtitle: "One reminder if a session sits blocked on you.") {
+                PanelDivider()
+                PanelRow(title: "In full screen, only what needs me") {
+                    Toggle("", isOn: $notificationManager.quietInFullScreen).labelsHidden()
+                }
+                PanelDivider()
+                PanelRow(title: "Nudge me once if I forget") {
                     Toggle("", isOn: $notificationManager.nudgeEnabled).labelsHidden()
                 }
                 PanelDivider()
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack(alignment: .center, spacing: 12) {
-                        Image(systemName: "speaker.wave.2.fill")
-                            .font(.system(size: 14, weight: .medium))
-                            .foregroundColor(Panel.icon)
-                            .frame(width: Panel.iconColumn)
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text("Sound").font(Panel.title).foregroundColor(Panel.primary)
-                            Text(notificationManager.soundOnlyWhenBlocked
-                                 ? "Only when an agent is blocked on you."
-                                 : "A short cue when an agent needs you or finishes.")
-                                .font(Panel.subtitle).foregroundColor(Panel.secondary)
-                        }
-                    }
-                    PanelSegmented(options: [("all", "All"), ("blocked", "Only when blocked"), ("off", "Off")], selection: Binding(
+                PanelRow(title: "Sound") {
+                    PanelSegmented(options: [("all", "All"), ("blocked", "When blocked"), ("off", "Off")], selection: Binding(
                         get: { notificationManager.soundEnabled ? (notificationManager.soundOnlyWhenBlocked ? "blocked" : "all") : "off" },
                         set: { mode in
                             notificationManager.soundEnabled = mode != "off"
@@ -265,10 +228,18 @@ private struct AlertsPane: View {
                         }
                     ))
                     .fixedSize()
-                    .padding(.leading, Panel.iconColumn + 12)
+                }
+            }
+
+            PanelSection("Hold ⌃⌥ on a card to see its keys") {
+                Grid(alignment: .leading, horizontalSpacing: 24, verticalSpacing: 10) {
+                    GridRow { shortcut("A", "Allow"); shortcut("D", "Deny") }
+                    GridRow { shortcut("S", "Allow this session"); shortcut("R", "Reply or add a note") }
+                    GridRow { shortcut("1–6", "Pick an answer"); shortcut("N", "Next card") }
+                    GridRow { shortcut("O", "Open its window"); Color.clear.frame(height: 1) }
                 }
                 .padding(.horizontal, Panel.rowPadding)
-                .padding(.vertical, 13)
+                .padding(.vertical, 14)
             }
         }
     }
@@ -310,6 +281,9 @@ private struct KeyCaps: View {
 
 private struct CharacterPane: View {
     @ObservedObject private var settings = CharacterSettings.shared
+    /// What a click on the portrait does next.
+    @State private var trick: PeekTrick?
+    private static let tricks: [PeekTrick] = [.wave, .twirl, .peekaboo, .pullUp, .slip, .monkeyBars]
 
     var body: some View {
         VStack(alignment: .leading, spacing: 22) {
@@ -331,7 +305,13 @@ private struct CharacterPane: View {
                 } else {
                     // One character: a portrait, not a picker with one option.
                     HStack(spacing: 16) {
-                        NotchTile(state: .need, size: 96, radius: 20)
+                        // Give it a poke.
+                        Button { trick = Self.tricks[(Self.tricks.firstIndex(of: trick ?? .doze).map { $0 + 1 } ?? 0) % Self.tricks.count] } label: {
+                            NotchTile(state: .work, size: 96, radius: 20, celebrate: trick)
+                        }
+                        .buttonStyle(IslandPressStyle())
+                        .help("Say hi")
+                        .accessibilityLabel("Say hi to \(settings.kind.displayName)")
                         VStack(alignment: .leading, spacing: 5) {
                             Text(settings.kind.displayName)
                                 .font(.system(size: 17, weight: .semibold))
@@ -347,22 +327,14 @@ private struct CharacterPane: View {
                 }
             }
 
-            PanelSection("Look and feel") {
+            PanelSection {
                 VStack(alignment: .leading, spacing: 12) {
-                    HStack(spacing: 12) {
-                        Image(systemName: "paintpalette.fill")
-                            .font(.system(size: 14, weight: .medium))
-                            .foregroundColor(Panel.icon)
-                            .frame(width: Panel.iconColumn)
-                        Text("Finish").font(Panel.title).foregroundColor(Panel.primary)
-                        Spacer()
-                    }
-                    HStack(spacing: 6) {
+                    Text("Finish").font(Panel.title).foregroundColor(Panel.primary)
+                    HStack(alignment: .top, spacing: 0) {
                         ForEach(settings.kind.finishes) { finish in
                             swatch(finish)
                         }
                     }
-                    .padding(.leading, Panel.iconColumn + 12)
                     // the finish's colours, when it has any
                     let tones = settings.finish.tones
                     if !tones.isEmpty {
@@ -373,7 +345,6 @@ private struct CharacterPane: View {
                                 .foregroundColor(Panel.secondary)
                                 .padding(.leading, 2)
                         }
-                        .padding(.leading, Panel.iconColumn + 12)
                         .transition(.opacity)
                     }
                 }
@@ -381,22 +352,20 @@ private struct CharacterPane: View {
                 .padding(.vertical, 13)
                 PanelDivider()
                 VStack(alignment: .leading, spacing: 10) {
-                    HStack(alignment: .top, spacing: 12) {
-                        Image(systemName: "wind")
-                            .font(.system(size: 14, weight: .medium))
-                            .foregroundColor(Panel.icon)
-                            .frame(width: Panel.iconColumn)
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text("Motion").font(Panel.title).foregroundColor(Panel.primary)
-                            Text(settings.motion.note).font(Panel.subtitle).foregroundColor(Panel.secondary)
-                        }
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Motion").font(Panel.title).foregroundColor(Panel.primary)
+                        Text(settings.motion.note).font(Panel.subtitle).foregroundColor(Panel.secondary)
                     }
                     PanelSegmented(options: CharacterMotion.allCases.map { ($0, $0.displayName) }, selection: $settings.motion)
                         .fixedSize()
-                        .padding(.leading, Panel.iconColumn + 12)
                 }
                 .padding(.horizontal, Panel.rowPadding)
                 .padding(.vertical, 13)
+                PanelDivider()
+                PanelRow(title: "Practice run", subtitle: "30 seconds in the notch, together.") {
+                    Button("Start") { Tour.shared.start() }
+                        .buttonStyle(PanelButtonStyle(kind: .secondary))
+                }
             }
         }
     }
@@ -459,7 +428,10 @@ private struct CharacterPane: View {
                 Text(name)
                     .font(Island.caption.weight(selected ? .semibold : .medium))
                     .foregroundColor(selected ? Panel.primary : Panel.secondary)
+                    .lineLimit(1)
+                    .fixedSize()
             }
+            .frame(maxWidth: .infinity)
             .contentShape(Rectangle())
         }
         .buttonStyle(IslandPressStyle())
@@ -485,7 +457,7 @@ private struct AboutPane: View {
                     HStack(spacing: 10) {
                         StatusDot(color: check.level == .good ? CharacterState.done.color
                                   : (check.level == .warning ? CharacterState.need.color : Panel.tertiary), size: 7)
-                            .frame(width: Panel.iconColumn)
+                            .frame(width: 14)
                         Text(check.title).font(Panel.title).foregroundColor(Panel.primary)
                         Spacer(minLength: 12)
                         Text(check.detail)
@@ -514,15 +486,14 @@ private struct AboutPane: View {
             .onAppear { checks = Health.checks() }
 
             PanelSection {
-                PanelRow(icon: "arrow.triangle.2.circlepath", title: "Updates",
-                         subtitle: "New versions download quietly; restart when it suits you.") {
+                PanelRow(title: "Updates", subtitle: "They download quietly. Restart when it suits you.") {
                     Button("Check now") { updater?.checkForUpdates() }
-                        .buttonStyle(PanelButtonStyle(kind: .outline))
+                        .buttonStyle(PanelButtonStyle(kind: .secondary))
                         .disabled(updater == nil)
                 }
                 PanelDivider()
-                PanelRow(icon: "chart.bar.fill", title: "Share anonymous usage data",
-                         subtitle: "Three anonymous counts: installed, open today, used with an agent today. No IDs, never your code or prompts.") {
+                PanelRow(title: "Share anonymous counts",
+                         subtitle: "Installs, days open, days used with an agent, how cards get answered, and update restarts. No IDs, never your code or prompts.") {
                     Toggle("", isOn: $notificationManager.telemetryEnabled).labelsHidden()
                 }
             }

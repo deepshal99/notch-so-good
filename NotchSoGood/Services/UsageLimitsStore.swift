@@ -204,14 +204,14 @@ final class UsageLimitsStore: ObservableObject {
     /// "4h 30m" / "45m" countdown until a window resets.
     static func resetCountdown(_ date: Date) -> String { duration(date.timeIntervalSinceNow) }
 
-    /// "2d 3h" / "4h 30m" / "45m".
+    /// "2d 3h" / "4h 30m" / "45m"; a zero is left off.
     static func duration(_ seconds: TimeInterval) -> String {
         let secs = max(0, Int(seconds))
         let days = secs / 86400
         let hours = (secs % 86400) / 3600
         let minutes = (secs % 3600) / 60
-        if days > 0 { return "\(days)d \(hours)h" }
-        if hours > 0 { return "\(hours)h \(minutes)m" }
+        if days > 0 { return hours == 0 ? "\(days)d" : "\(days)d \(hours)h" }
+        if hours > 0 { return minutes == 0 ? "\(hours)h" : "\(hours)h \(minutes)m" }
         return "\(minutes)m"
     }
 
@@ -226,7 +226,8 @@ final class UsageLimitsStore: ObservableObject {
     }
 
     nonisolated private static func fetchWindows() async -> FetchResult {
-        guard let token = loadAccessToken() else {
+        // An agent that's switched off is left alone: its login isn't read either.
+        guard AgentLink.claude.isOn, let token = loadAccessToken() else {
             return FetchResult(windows: nil, signedOut: true)
         }
         guard let url = URL(string: "https://api.anthropic.com/api/oauth/usage") else {
@@ -313,7 +314,7 @@ final class UsageLimitsStore: ObservableObject {
     /// Any failure — missing file, missing token, network error, or an
     /// unexpected response shape — is silent and returns nil; it never crashes.
     nonisolated private static func fetchCodexWindows() async -> FetchResult {
-        guard let credentials = loadCodexCredentials() else {
+        guard AgentLink.codex.isOn, let credentials = loadCodexCredentials() else {
             return FetchResult(windows: nil, signedOut: true)
         }
         guard let url = URL(string: "https://chatgpt.com/backend-api/wham/usage") else {

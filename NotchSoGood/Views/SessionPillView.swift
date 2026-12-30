@@ -30,6 +30,10 @@ struct SessionPillView: View {
         _appeared = State(initialValue: appearImmediately)
     }
     private var hovered: Bool { hoverMonitor.isHovered }
+    /// What you just answered; the list takes over if you point at the pill.
+    private var receipt: PillDataSource.Receipt? { hovered ? nil : dataSource.receipt }
+    /// As wide as a card: open, or showing a receipt.
+    private var wide: Bool { hovered || receipt != nil }
 
     private var sessions: [NotificationManager.SessionInfo] { dataSource.sessions }
     private var primaryStartTime: Date { dataSource.primaryStartTime }
@@ -38,7 +42,7 @@ struct SessionPillView: View {
     private let wingExpanded = PillLayout.wingExpanded
 
     /// The concave fillets at the top corners: the pill's walls sit this far in.
-    private var wall: CGFloat { hasNotch ? (hovered ? 9 : 6) : 0 }
+    private var wall: CGFloat { hasNotch ? (wide ? PillLayout.openWall : PillLayout.closedWall) : 0 }
     /// Wall → text column. Matches the notification cards (24 from the wall).
     private let column: CGFloat = Island.inset + Island.cardPadding
 
@@ -49,14 +53,21 @@ struct SessionPillView: View {
         limits.sessionWindow(for: sessions.first?.agentSource ?? .claude)
     }
 
-    private var wing: CGFloat { hovered ? wingExpanded : wingCollapsed }
+    private var wing: CGFloat { wide ? wingExpanded : wingCollapsed }
     private var pillWidth: CGFloat { notchWidth + (wing * 2) }
     private var maxWidth: CGFloat { notchWidth + (wingExpanded * 2) }
     private var maxHeight: CGFloat { notchHeight + PillLayout.maxContentHeight }
     private var expandedContentHeight: CGFloat {
         PillLayout.contentHeight(for: sessions, runway: dataSource.showsRunway)
     }
-    private var pillTotalHeight: CGFloat { hovered ? (notchHeight + expandedContentHeight) : notchHeight }
+    private var pillTotalHeight: CGFloat {
+        if hovered { return notchHeight + expandedContentHeight }
+        return notchHeight + (receipt == nil ? 0 : PillLayout.receiptRow)
+    }
+    private var bottomRadius: CGFloat {
+        if hovered { return 24 }
+        return receipt == nil ? notchHeight / 2 : PillLayout.receiptRadius
+    }
 
     /// With a notch the pill comes out of the hardware itself, so it grows
     /// rather than fades. Without one (or with Reduce Motion) it fades in.
@@ -76,6 +87,14 @@ struct SessionPillView: View {
                     .frame(width: pillWidth, height: pillTotalHeight)
 
                 header()
+
+                if let receipt {
+                    ReceiptRow(receipt: receipt, session: sessions.first { $0.id == receipt.sessionId })
+                        .padding(.horizontal, wall + column)
+                        .frame(width: pillWidth, height: PillLayout.receiptRow - 6)
+                        .padding(.top, notchHeight)
+                        .transition(.opacity)
+                }
 
                 if hovered {
                     VStack(spacing: 0) {
@@ -102,6 +121,7 @@ struct SessionPillView: View {
             .onTapGesture { onTap(sessions.first?.id) }
             .opacity(appeared || emergesFromNotch ? 1 : 0)
             .animation(Island.spring, value: hovered)
+            .animation(reduceMotion ? .easeOut(duration: 0.2) : Island.spring, value: receipt)
             .accessibilityElement(children: .contain)
             .accessibilityLabel(pillAccessibilityLabel)
         }
@@ -128,8 +148,8 @@ struct SessionPillView: View {
             // in until usage is known (or when it can't be read).
             // Collapsed, it centres in the wing clear of the corner fillet.
             trailingStatus()
-                .frame(width: hovered ? nil : wing - wall - 2)
-                .padding(.trailing, hovered ? wall + column : wall + 2)
+                .frame(width: wide ? nil : wing - wall - 2)
+                .padding(.trailing, wide ? wall + column : wall + 2)
                 .frame(width: wing, alignment: .trailing)
         }
         .frame(width: pillWidth, height: notchHeight)
@@ -149,11 +169,13 @@ struct SessionPillView: View {
             // Frames that wouldn't visibly change are skipped either way.
             framesPerSecond: (hovered || characterState == .need) ? 60 : PillLayout.restingFPS,
             lively: true,
-            activity: activity
+            activity: activity,
+            celebrate: dataSource.gesture.trick,
+            celebrateID: dataSource.gesture.id
         )
         .frame(width: wingCollapsed, height: notchHeight + PillLayout.characterOverhang)
         .allowsHitTesting(false)
-        .padding(.leading, hovered ? wall + column - 17 : 0)
+        .padding(.leading, wide ? wall + column - 17 : 0)
         // Out from behind the notch, and back in when the last session ends.
         .offset(x: appeared || !emergesFromNotch ? 0 : wingCollapsed)
     }
@@ -161,12 +183,12 @@ struct SessionPillView: View {
     @ViewBuilder
     private func trailingStatus() -> some View {
         if let runway {
-            RunwayIndicator(percentLeft: runway.percentLeft, compact: !hovered)
+            RunwayIndicator(percentLeft: runway.percentLeft, compact: !wide)
         } else {
             let primary = sessions.first
             let waiting = primary?.status == .needsInput || primary?.status == .needsPermission
             ElapsedText(since: primaryStartTime, compact: true,
-                        font: .system(size: hovered ? Island.smallSize : Island.captionSize, weight: .semibold).monospacedDigit(),
+                        font: .system(size: wide ? Island.smallSize : Island.captionSize, weight: .semibold).monospacedDigit(),
                         color: waiting ? CharacterState.need.color : .white.opacity(0.72))
                 .accessibilityLabel("Elapsed")
         }
@@ -174,9 +196,9 @@ struct SessionPillView: View {
 
     private var pillShape: AnyShape {
         guard hasNotch else {
-            return AnyShape(RoundedRectangle(cornerRadius: hovered ? 24 : notchHeight / 2, style: .continuous))
+            return AnyShape(RoundedRectangle(cornerRadius: bottomRadius, style: .continuous))
         }
-        return AnyShape(NotchShape(topRadius: wall, bottomRadius: hovered ? 24 : notchHeight / 2))
+        return AnyShape(NotchShape(topRadius: wall, bottomRadius: bottomRadius))
     }
 
     private var pillAccessibilityLabel: String {
@@ -249,6 +271,11 @@ struct SessionPillView: View {
         return rows
     }
 
+    /// Bring a finished session's card back, to read or answer it.
+    private func reply(to session: NotificationManager.SessionInfo) -> (() -> Void)? {
+        session.finished == nil ? nil : { NotificationManager.shared.reopenFinished(sessionId: session.id) }
+    }
+
     /// Row content inset from the list edge so text lands on the column.
     private var rowInset: CGFloat { column - Island.inset }
 
@@ -256,7 +283,7 @@ struct SessionPillView: View {
     /// where and what it's doing right now; elapsed on the right.
     private func sessionRow(_ session: NotificationManager.SessionInfo) -> some View {
         Button { onTap(session.id) } label: {
-            IslandSessionRow(session: session)
+            IslandSessionRow(session: session, onReply: reply(to: session))
                 .padding(.leading, rowInset - 3.5)
                 .padding(.trailing, rowInset)
                 .frame(height: PillLayout.sessionRow)
@@ -267,34 +294,26 @@ struct SessionPillView: View {
         .accessibilityHint("Opens this session in its terminal")
     }
 
-    /// Several sessions in one repo: its name, how many, and how many need
-    /// you; then a row each, naming its workspace.
+    /// Several sessions in one repo: its name, then a row each, naming its
+    /// workspace. The rows say the rest.
     private func groupHeader(_ name: String, sessions: [NotificationManager.SessionInfo]) -> some View {
-        let waiting = sessions.filter { $0.status == .needsInput || $0.status == .needsPermission }.count
-        return HStack(spacing: 6) {
+        HStack(spacing: 6) {
             Text(name)
-                .font(Island.meta.weight(.semibold))
-                .foregroundColor(Island.secondary)
-                .lineLimit(1)
-            Text("\(sessions.count) sessions")
-                .font(Island.caption)
+                .font(Island.meta)
                 .foregroundColor(Island.tertiary)
-            if waiting > 0 {
-                Text("· \(waiting) need\(waiting == 1 ? "s" : "") you")
-                    .font(Island.caption)
-                    .foregroundColor(CharacterState.need.color)
-            }
+                .lineLimit(1)
             Spacer(minLength: 0)
         }
         .padding(.horizontal, rowInset)
         .padding(.bottom, 2)
         .frame(height: PillLayout.groupHeader, alignment: .bottom)
         .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(name), \(sessions.count) sessions")
     }
 
     private func subSessionRow(_ session: NotificationManager.SessionInfo, group: String) -> some View {
         Button { onTap(session.id) } label: {
-            IslandSessionRow(session: session, group: group)
+            IslandSessionRow(session: session, group: group, onReply: reply(to: session))
                 .padding(.leading, rowInset - 3.5)
                 .padding(.trailing, rowInset)
                 .frame(height: PillLayout.subSessionRow)
@@ -324,7 +343,7 @@ struct SessionPillView: View {
                 .foregroundColor(Island.secondary)
                 .lineLimit(1)
             Spacer(minLength: 8)
-            ElapsedText(since: sub.startTime)
+            ElapsedText(since: sub.startTime, calm: true)
         }
         .padding(.leading, rowInset + 3)
         .padding(.trailing, rowInset)
@@ -343,11 +362,9 @@ struct SessionPillView: View {
                     .font(Island.caption)
                     .foregroundColor(Island.secondary)
                 Spacer(minLength: 6)
-                Text("\(pct)% left")
-                    .font(Island.numeric)
-                    .foregroundColor(Color.white.opacity(0.85))
+                // How much is left is the ring's job, just above.
                 if let resets = window?.resetsAt {
-                    Text("· resets in \(UsageLimitsStore.resetCountdown(resets))")
+                    Text("resets in \(UsageLimitsStore.resetCountdown(resets))")
                         .font(Island.numeric)
                         .foregroundColor(Island.tertiary)
                 }
@@ -368,6 +385,35 @@ struct SessionPillView: View {
             Rectangle().fill(Island.hairline).frame(height: 1).padding(.horizontal, rowInset)
         }
         .opacity(hovered ? 1 : 0)
+        .accessibilityElement(children: .combine)
+        .accessibilityValue("\(pct) percent left")
+    }
+}
+
+// MARK: - Receipt
+
+/// One line under the pill for a few seconds after you answer: what you said,
+/// about what, and whether the agent is on it.
+struct ReceiptRow: View {
+    let receipt: PillDataSource.Receipt
+    let session: NotificationManager.SessionInfo?
+
+    private var working: Bool { receipt.follows && session?.status == .running }
+
+    var body: some View {
+        HStack(spacing: 8) {
+            AgentMark(agent: receipt.agent, working: working, size: 11).padding(.horizontal, -2)
+            Text(receipt.verdict)
+                .font(Island.meta.weight(.semibold))
+                .foregroundColor(Island.primary)
+                .fixedSize()
+            Text(receipt.detail)
+                .font(Island.detail)
+                .foregroundColor(Island.tertiary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+            Spacer(minLength: 0)
+        }
         .accessibilityElement(children: .combine)
     }
 }

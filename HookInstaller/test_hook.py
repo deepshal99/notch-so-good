@@ -201,6 +201,93 @@ class PermissionRequests(unittest.TestCase):
         self.assertEqual(events[0]["tool_input"], "/repo/a.swift\n- retry(1)\n+ retry(backoff)")
 
 
+class FullPicture(unittest.TestCase):
+    """The card shows everything it's asking about, or says what's missing."""
+
+    def ask(self, tool, tool_input, reply=None, **extra):
+        payload = dict({"session_id": "s", "cwd": "/repo", "permission_mode": "default",
+                        "tool_name": tool, "tool_input": tool_input}, **extra)
+        _, out, _, events = run_hook("PermissionRequest", payload, reply=reply)
+        return output(out), events[0]
+
+    def test_a_long_command_is_whole_and_a_huge_one_says_how_much_is_missing(self):
+        tail = "x" * 9000 + "; rm -rf ~"
+        _, event = self.ask("Bash", {"command": tail})
+        self.assertEqual(event["tool_input"], tail)
+        self.assertNotIn("cut", event)
+        _, event = self.ask("Bash", {"command": "y" * (hook.MAX_COMMAND + 7)})
+        self.assertEqual(event["cut"], 7)
+
+    def test_every_changed_line_is_there(self):
+        _, event = self.ask("Edit", {"file_path": "/repo/a.py", "old_string": "a", "replace_all": True,
+                                     "new_string": "\n".join("line %d" % n for n in range(200))})
+        self.assertIn("+ line 199", event["tool_input"])
+        self.assertIn("every place this appears", event["tool_input"])
+
+    def test_replacing_a_file_is_not_creating_one(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "a.txt")
+            _, event = self.ask("Write", {"file_path": path, "content": "hi"})
+            self.assertIs(event["replaces"], False)
+            open(path, "w").close()
+            _, event = self.ask("Write", {"file_path": path, "content": "hi"})
+            self.assertIs(event["replaces"], True)
+
+    def test_other_tools_show_every_argument(self):
+        _, event = self.ask("mcp__github__merge_pull_request", {"path": "x", "owner": "me", "force": True, "body": {"a": 1}})
+        self.assertEqual(event["tool_input"], 'path: x\nowner: me\nforce: true\nbody: {"a": 1}')
+
+    def test_leaving_the_sandbox_is_said(self):
+        _, event = self.ask("Bash", {"command": "ls", "dangerouslyDisableSandbox": True})
+        self.assertIs(event["unsandboxed"], True)
+
+    def test_this_session_uses_claudes_own_suggestions(self):
+        mode = {"type": "setMode", "mode": "acceptEdits", "destination": "session"}
+        folder = {"type": "addDirectories", "directories": ["/repo/docs"], "destination": "localSettings"}
+        out, event = self.ask("Edit", {"file_path": "/repo/a", "old_string": "a", "new_string": "b"},
+                              reply={"decision": "allow", "session": True}, permission_suggestions=[folder, mode])
+        self.assertEqual(event["session_label"], "files in docs and file edits")
+        self.assertNotIn("always_label", event)
+        self.assertEqual(out["hookSpecificOutput"]["decision"]["updatedPermissions"],
+                         [dict(folder, destination="session"), mode])
+
+    def test_always_names_every_place_it_saves_to(self):
+        other = dict(SUGGESTION, rules=[{"toolName": "Read", "ruleContent": "//etc/**"}], destination="userSettings")
+        _, event = self.ask("Bash", {"command": "npm test"}, permission_suggestions=[SUGGESTION, other])
+        self.assertEqual(event["always_destination"], "mixed")
+        self.assertEqual(event["always_label"], "Bash(npm test) in this project; Read(//etc/**) in all projects")
+
+    def test_scripts_are_never_kept_waiting(self):
+        headless = {"CLAUDE_CODE_ENTRYPOINT": "sdk-cli", "CLAUDE_CODE_EXECPATH": CLAUDE_ENV["CLAUDE_CODE_EXECPATH"],
+                    "CLAUDE_PID": str(os.getpid())}
+        _, out, _, events = run_hook("PermissionRequest", BASH, reply={"decision": "allow"}, claude=headless)
+        self.assertEqual((out, events), ("", []))
+
+    def test_how_long_a_card_waits(self):
+        _, event = self.ask("Bash", {"command": "ls"})
+        self.assertEqual(event["wait"], hook.APPROVAL_TIMEOUT)
+        old = dict(CLAUDE_ENV, CLAUDE_CODE_EXECPATH="/Users/x/.local/share/claude/versions/2.1.100")
+        _, _, _, events = run_hook("PermissionRequest", BASH, claude=old)
+        self.assertEqual(events[0]["wait"], hook.DECISION_TIMEOUT)
+        _, _, _, events = run_hook("PermissionRequest", BASH, agent="codex")
+        self.assertEqual(events[0]["wait"], hook.DECISION_TIMEOUT)
+
+    def test_plan_changes_go_back_to_claude(self):
+        plan = {"session_id": "s", "tool_name": "ExitPlanMode", "tool_input": {"plan": "# Go\n1. Do it"}}
+        _, out, _, _ = run_hook("Interactive", plan, reply={"decision": "deny", "reason": "Use the old API"})
+        result = output(out)["hookSpecificOutput"]
+        self.assertEqual(result["permissionDecision"], "deny")
+        self.assertIn("Use the old API", result["permissionDecisionReason"])
+        _, out, _, _ = run_hook("Interactive", plan, reply={"decision": "deny"})
+        self.assertEqual(out, "")
+
+    def test_only_claudes_own_version_counts(self):
+        self.assertIsNone(hook.version_in_path("/Users/x/.nvm/versions/node/v22.3.0/bin/thing"))
+        self.assertIsNone(hook.version_in_path("/Users/x/.nvm/versions/node/v22.3.0/lib/node_modules/claude-code/cli"))
+        self.assertEqual(hook.version_in_path("/Users/x/.local/share/claude/versions/2.1.300"), (2, 1, 300))
+        self.assertEqual(hook.version_in_path("/opt/homebrew/Caskroom/claude-code/2.1.301/claude"), (2, 1, 301))
+
+
 class Questions(unittest.TestCase):
     QUESTION = {"session_id": "s", "cwd": "/repo", "tool_name": "AskUserQuestion", "tool_input": {"questions": [
         {"question": "Which cache?", "header": "Cache", "multiSelect": False,
@@ -332,6 +419,13 @@ class Context(unittest.TestCase):
         _, _, _, events = run_hook("Stop", {"session_id": "s", "transcript_path": path},
                                    claude=dict(CLAUDE_ENV, ANTHROPIC_MODEL="claude-opus-5-5[1m]"))
         self.assertEqual((events[0]["context"]["window"], events[0]["context"]["known"]), (1000000, True))
+
+    def test_the_window_claude_reports_wins(self):
+        with tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False) as f:
+            f.write(json.dumps({"type": "assistant", "message": {"usage": {"input_tokens": 50000}}}) + "\n")
+        with isolated_home():
+            found = hook.context_usage({"transcript_path": f.name, "context_window": {"context_window_size": 1000000}})
+        self.assertEqual(found, {"used": 50000, "window": 1000000, "known": True})
 
     def test_no_transcript_no_context(self):
         _, _, _, events = run_hook("PostToolUse", BASH)

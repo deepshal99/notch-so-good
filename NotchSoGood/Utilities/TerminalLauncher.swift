@@ -14,31 +14,39 @@ struct TerminalLauncher {
     /// If none of those is running we do nothing. Launching an unrelated
     /// Terminal window — the old fallback — looks exactly like "it took me
     /// somewhere that isn't my session".
-    @discardableResult
     static func focusClaudeCode(
         sessionId: String? = nil,
         sourceBundleId: String? = nil,
         cwd: String? = nil,
         sourcePid: pid_t? = nil
-    ) -> Bool {
+    ) {
+        #if DEBUG
+        if StateCheck.isOn { return }          // never pull an app forward in a test
+        #endif
         // The agent's terminal device pins the exact tab, even when several
-        // sessions share a folder. Under tmux, the pane gets selected and the
-        // terminal showing that tmux session is the one to bring forward.
-        var tty = sourcePid.flatMap(ProcessTree.tty(of:))
-        var ownerPid = sourcePid
-        if let sourcePid, let paneTTY = tty, ProcessTree.isUnderTmux(sourcePid),
-           let client = selectTmuxPane(tty: paneTTY) {
-            tty = client.tty
-            ownerPid = client.pid
+        // sessions share a folder.
+        let tty = sourcePid.flatMap(ProcessTree.tty(of:))
+        guard let sourcePid, let paneTTY = tty, ProcessTree.isUnderTmux(sourcePid) else {
+            bringForward(ownerPid: sourcePid, bundleId: sourceBundleId, tty: tty, cwd: cwd)
+            return
         }
-        guard let app = resolveApp(sourcePid: ownerPid, sourceBundleId: sourceBundleId) else {
-            return false
+        // Under tmux, the pane gets selected and the terminal showing that tmux
+        // session is the one to bring forward. tmux is asked off the main
+        // thread: a stuck server must never freeze the notch.
+        targetingQueue.async {
+            let client = selectTmuxPane(tty: paneTTY)
+            DispatchQueue.main.async {
+                bringForward(ownerPid: client?.pid ?? sourcePid, bundleId: sourceBundleId, tty: client?.tty ?? paneTTY, cwd: cwd)
+            }
         }
+    }
+
+    private static func bringForward(ownerPid: pid_t?, bundleId: String?, tty: String?, cwd: String?) {
+        guard let app = resolveApp(sourcePid: ownerPid, sourceBundleId: bundleId) else { return }
 
         // Activate immediately so the click feels instant, then do the slower
         // tab/window targeting off the main thread.
-        let activated = app.activate()
-        if !activated {
+        if !app.activate() {
             // A single retry covers the common "app was mid-launch" race.
             app.activate(options: [.activateAllWindows])
         }
@@ -52,7 +60,6 @@ struct TerminalLauncher {
                 raiseMatchingWindow(app: app, cwd: folder)
             }
         }
-        return true
     }
 
     /// AppleScript and CLI round-trips can take hundreds of milliseconds; never
@@ -350,8 +357,6 @@ struct TerminalLauncher {
         AXUIElementSetAttributeValue(window, kAXMainAttribute as CFString, kCFBooleanTrue)
     }
 
-    // MARK: - Matching
-
     // MARK: - Process helpers
 
     /// Locate a CLI tool without relying on PATH, which is near-empty for
@@ -369,7 +374,9 @@ struct TerminalLauncher {
         return candidates.first { FileManager.default.isExecutableFile(atPath: $0) }
     }
 
-    private static func run(_ executable: String, _ arguments: [String]) -> (status: Int32, output: Data) {
+    /// Run a tool and read its output, giving up after `timeout`: these talk
+    /// to other apps, and one that hangs would block every jump after it.
+    private static func run(_ executable: String, _ arguments: [String], timeout: TimeInterval = 2) -> (status: Int32, output: Data) {
         let task = Process()
         task.executableURL = URL(fileURLWithPath: executable)
         task.arguments = arguments
@@ -381,10 +388,13 @@ struct TerminalLauncher {
         } catch {
             return (-1, Data())
         }
+        let limit = DispatchWorkItem { if task.isRunning { task.terminate() } }
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + timeout, execute: limit)
         // Read before waiting so a chatty tool can't fill the pipe and deadlock.
         let output = pipe.fileHandleForReading.readDataToEndOfFile()
         task.waitUntilExit()
-        return (task.terminationStatus, output)
+        limit.cancel()
+        return (task.terminationReason == .exit ? task.terminationStatus : -1, output)
     }
 
     /// Quote and escape a value for embedding in AppleScript source.
@@ -399,16 +409,9 @@ struct TerminalLauncher {
     /// Through `osascript`, because NSAppleScript isn't safe off the main
     /// thread and these run on the targeting queue.
     private static func runAppleScript(_ source: String) -> Bool {
-        let task = Process()
-        task.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-        task.arguments = ["-e", source]
-        let out = Pipe()
-        task.standardOutput = out
-        task.standardError = FileHandle.nullDevice
-        do { try task.run() } catch { return false }
-        task.waitUntilExit()
-        guard task.terminationStatus == 0 else { return false }
-        let text = String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-        return text.trimmingCharacters(in: .whitespacesAndNewlines) == "true"
+        // Longer: the first time, macOS asks whether we may control the app.
+        let result = run("/usr/bin/osascript", ["-e", source], timeout: 60)
+        guard result.status == 0 else { return false }
+        return String(decoding: result.output, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines) == "true"
     }
 }

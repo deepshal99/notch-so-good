@@ -983,3 +983,5 @@ html.own-swipe, html.own-swipe body { touch-action: none; overscroll-behavior: n
 /* phones: the sound hint is a line in the hero, not pinned over the page */
 .sound-hint.inline { position: static; margin: 14px auto 0; right: auto; bottom: auto; }
 .sound-hint.inline.past { opacity: 1; pointer-events: auto; }
+/* at the end of the page the hint would sit on the footer's links */
+body.at-end .sound-hint { opacity: 0; pointer-events: none; }

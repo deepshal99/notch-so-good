@@ -18,6 +18,8 @@ struct NotchNotification: Identifiable {
     let interaction: CardInteraction?
     /// A finished session that can be answered from the card (its reply hook is listening).
     let canReply: Bool
+    /// What else is known about the request (see RequestFacts).
+    var facts = RequestFacts()
     /// Part of the first-run practice tour (not from an agent).
     var tour: TourStep? = nil
 

@@ -4,8 +4,8 @@
 #
 # Downloads the latest release, installs it to /Applications and opens it. The
 # app sets up its agent hooks and Open at Login itself, and updates itself from
-# then on. Needs nothing beyond what ships with macOS.
-set -e
+# then on.
+set -eo pipefail
 
 REPO="deepshal99/notch-so-good"
 APP="/Applications/NotchSoGood.app"
@@ -19,14 +19,16 @@ echo -e "${BOLD}  Notch So Good${RESET} ${DIM}· a tiny coworker in your notch${
 echo ""
 
 echo -e "  ${DIM}Finding the latest release…${RESET}"
-# printf, not echo: some shells expand the \n escapes inside the JSON body.
-RELEASE_JSON=$(curl -fsSL "https://api.github.com/repos/$REPO/releases/latest")
-read -r TAG URL < <(printf '%s' "$RELEASE_JSON" | /usr/bin/python3 -c "
-import sys, json
-release = json.loads(sys.stdin.read(), strict=False)
-url = next((a['browser_download_url'] for a in release.get('assets', []) if a['name'].endswith('.zip')), '')
-print(release.get('tag_name', ''), url)
-")
+RELEASE="$TMP_DIR/release.json"
+curl -fsSL -o "$RELEASE" "https://api.github.com/repos/$REPO/releases/latest" || true
+TAG=$(plutil -extract tag_name raw -o - "$RELEASE" 2>/dev/null || true)
+URL=""
+for i in 0 1 2 3 4 5; do
+    NAME=$(plutil -extract "assets.$i.name" raw -o - "$RELEASE" 2>/dev/null) || break
+    case "$NAME" in
+        NotchSoGood-*.zip) URL=$(plutil -extract "assets.$i.browser_download_url" raw -o - "$RELEASE"); break ;;
+    esac
+done
 if [ -z "$URL" ]; then
     echo -e "  ${RED}Couldn't find a download.${RESET} Try again in a minute, or: brew install --cask deepshal99/tap/notch-so-good"
     exit 1
@@ -34,18 +36,40 @@ fi
 
 echo -e "  ${DIM}Downloading ${TAG}…${RESET}"
 curl -fsSL -o "$TMP_DIR/app.zip" "$URL"
-ditto -xk "$TMP_DIR/app.zip" "$TMP_DIR"
+mkdir "$TMP_DIR/new"
+ditto -xk "$TMP_DIR/app.zip" "$TMP_DIR/new"
+NEW="$TMP_DIR/new/NotchSoGood.app"
 
-# Replace any running or older copy, including the old "Notch So Good.app" name.
-pkill -x NotchSoGood 2>/dev/null && sleep 1 || true
-rm -rf "/Applications/Notch So Good.app" "$APP"
-if ! cp -R "$TMP_DIR/NotchSoGood.app" "$APP" 2>/dev/null; then
-    echo -e "  ${RED}Couldn't write to /Applications.${RESET} Try: sudo cp -R \"$TMP_DIR/NotchSoGood.app\" /Applications/"
+# Only an app signed with the Notch So Good release certificate goes in: a
+# broken download, or one somebody swapped, stops here.
+SIGNER='identifier "com.notchsogood.app" and certificate root = H"5a286731fbc829d46bbff9ac10fe938baa55b24e"'
+if ! codesign --verify --deep --strict -R="$SIGNER" "$NEW" 2>/dev/null; then
+    echo -e "  ${RED}That download isn't signed by Notch So Good, so nothing was installed.${RESET}"
+    echo -e "  Try again, or tell us: https://github.com/$REPO/issues"
     exit 1
 fi
+
 # Not notarized (no Apple Developer account): clear the download flag so
 # Gatekeeper opens it without the "unidentified developer" detour.
-xattr -cr "$APP" 2>/dev/null || true
+xattr -cr "$NEW" 2>/dev/null || true
+
+# Copy it next to the old one first, then swap: if there's no room or no
+# permission, the copy you have is still there.
+STAGED="/Applications/.NotchSoGood-new-$$.app"
+trap 'rm -rf "$TMP_DIR" "$STAGED"' EXIT
+if ! ditto "$NEW" "$STAGED" 2>/dev/null; then
+    echo -e "  ${RED}Couldn't write to /Applications.${RESET} Try: brew install --cask deepshal99/tap/notch-so-good"
+    exit 1
+fi
+pkill -x NotchSoGood 2>/dev/null && sleep 1 || true
+if [ -e "$APP" ] && ! mv "$APP" "$TMP_DIR/old.app" 2>/dev/null; then
+    echo -e "  ${RED}Couldn't replace the copy in /Applications.${RESET} Move it to the Trash and run this again."
+    open "$APP" || true
+    exit 1
+fi
+mv "$STAGED" "$APP"
+# The app's old name, from its first versions.
+rm -rf "/Applications/Notch So Good.app"
 # Installers before 4.7 added their own login item; the app manages that now.
 rm -f "$HOME/Library/LaunchAgents/com.notchsogood.app.plist"
 

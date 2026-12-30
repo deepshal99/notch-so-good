@@ -6,11 +6,13 @@ class SoundManager {
     var isEnabled = true
     /// Only approvals, questions and errors make a sound.
     var onlyWhenBlocked = false
+    /// Silent until then ("Quiet for an hour").
+    var quietUntil: Date?
 
     private init() {}
 
     func play(for type: NotificationType) {
-        guard isEnabled else { return }
+        guard isEnabled, quietUntil.map({ $0 < Date() }) ?? true else { return }
         if onlyWhenBlocked, ![.permission, .question, .error].contains(type) { return }
 
         let soundName = type.soundName

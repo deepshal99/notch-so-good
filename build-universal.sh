@@ -1,7 +1,7 @@
 #!/bin/bash
 # Builds a universal (arm64 + x86_64) NotchSoGood.app bundle for distribution.
 # Output: NotchSoGood.app ready for zipping and uploading to GitHub Releases.
-set -e
+set -eo pipefail
 
 APP_NAME="NotchSoGood"
 APP_BUNDLE="$APP_NAME.app"
@@ -20,34 +20,29 @@ echo ""
 echo -e "${BOLD}Building universal binary...${RESET}"
 echo ""
 
-# Build for Apple Silicon
-echo -e "  ${CYAN}Building arm64...${RESET}"
-swift build -c release --arch arm64 2>&1 | grep -E "Build complete|error:" || true
-ARM64_BIN="$(swift build -c release --arch arm64 --show-bin-path 2>/dev/null | tail -1)/$APP_NAME"
 SLICES=$(mktemp -d)
-if [ -f "$ARM64_BIN" ]; then cp "$ARM64_BIN" "$SLICES/arm64"; ARM64_BIN="$SLICES/arm64"; fi
-if [ ! -f "$ARM64_BIN" ]; then
-    echo "Error: arm64 build failed"
-    exit 1
-fi
-echo -e "  ${GREEN}✓${RESET} arm64"
+trap 'rm -rf "$SLICES"' EXIT
 
-# Build for Intel
-echo -e "  ${CYAN}Building x86_64...${RESET}"
-swift build -c release --arch x86_64 2>&1 | grep -E "Build complete|error:" || true
-X86_BIN="$(swift build -c release --arch x86_64 --show-bin-path 2>/dev/null | tail -1)/$APP_NAME"
-if [ -f "$X86_BIN" ]; then cp "$X86_BIN" "$SLICES/x86_64"; X86_BIN="$SLICES/x86_64"; fi
-if [ ! -f "$X86_BIN" ]; then
-    echo "Error: x86_64 build failed"
-    exit 1
-fi
-echo -e "  ${GREEN}✓${RESET} x86_64"
+# One slice. A failed build stops here: the binary from last time is still in
+# .build, and must never be shipped in place of the one that didn't compile.
+build_slice() {
+    echo -e "  ${CYAN}Building $1...${RESET}"
+    if ! swift build -c release --arch "$1" > "$SLICES/$1.log" 2>&1; then
+        grep -E "error:" "$SLICES/$1.log" || tail -20 "$SLICES/$1.log"
+        echo "Error: $1 build failed"
+        exit 1
+    fi
+    cp "$(swift build -c release --arch "$1" --show-bin-path 2>/dev/null | tail -1)/$APP_NAME" "$SLICES/$1"
+    echo -e "  ${GREEN}✓${RESET} $1"
+}
+build_slice arm64
+build_slice x86_64
 
 # Create universal binary
 echo -e "  ${CYAN}Creating universal binary...${RESET}"
 UNIVERSAL_BIN=".build/universal/$APP_NAME"
 mkdir -p .build/universal
-lipo -create "$ARM64_BIN" "$X86_BIN" -output "$UNIVERSAL_BIN"
+lipo -create "$SLICES/arm64" "$SLICES/x86_64" -output "$UNIVERSAL_BIN"
 echo -e "  ${GREEN}✓${RESET} Universal ($(lipo -info "$UNIVERSAL_BIN" 2>&1 | sed 's/.*: //'))"
 
 # Assemble .app bundle
@@ -61,7 +56,7 @@ cp "NotchSoGood/Info.plist" "$CONTENTS/Info.plist"
 
 # Hook installers + the shared Python bridge. The Codex installer used to be
 # missing here, so universal builds silently shipped without Codex support.
-for f in install-hooks.sh install-codex-hooks.sh install-gemini-hooks.sh hook.py; do
+for f in install-hooks.sh install-codex-hooks.sh install-gemini-hooks.sh python.sh agent_hooks.py hook.py; do
     cp "HookInstaller/$f" "$RESOURCES/$f"
     chmod +x "$RESOURCES/$f"
 done
@@ -71,13 +66,15 @@ if [ -f "AppIcon.icns" ]; then
 fi
 
 # Embed Sparkle.framework
-SPARKLE_FW=$(find .build/artifacts -name "Sparkle.framework" -path "*/macos*" 2>/dev/null | head -1)
+SPARKLE_FW=$(find .build/artifacts -name "Sparkle.framework" -path "*/macos*" -print -quit 2>/dev/null || true)
 if [ -n "$SPARKLE_FW" ]; then
     cp -R "$SPARKLE_FW" "$FRAMEWORKS/"
     install_name_tool -add_rpath "@executable_path/../Frameworks" "$MACOS/$APP_NAME" 2>/dev/null || true
     echo -e "  ${GREEN}✓${RESET} Sparkle.framework embedded"
 else
-    echo -e "  ${DIM}Warning: Sparkle.framework not found${RESET}"
+    # The app links it: without it, it wouldn't even open.
+    echo "Error: Sparkle.framework not found in .build/artifacts"
+    exit 1
 fi
 
 # Anonymous counts (see Telemetry.swift): only when a key is provided.

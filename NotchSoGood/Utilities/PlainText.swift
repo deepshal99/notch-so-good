@@ -31,6 +31,14 @@ enum PlainText {
         return text
     }
 
+    /// A plan you're about to approve: only the marks go (headings, bold, code
+    /// ticks). Every word, path and link stays exactly as the agent wrote it.
+    static func plan(_ raw: String) -> String {
+        var text = raw.replacingOccurrences(of: #"(?m)^\s{0,3}#{1,6}\s+"#, with: "", options: .regularExpression)
+        text = text.replacingOccurrences(of: #"\*\*(?=\S)([^*\n]+?)(?<=\S)\*\*"#, with: "$1", options: .regularExpression)
+        return text.replacingOccurrences(of: #"(?<!`)`([^`\n]+)`(?!`)"#, with: "$1", options: .regularExpression)
+    }
+
     /// The last component of a path or URL when it looks like a file ("n06.png").
     private static func fileName(_ target: String) -> String? {
         let name = target.split(separator: "/").last.map(String.init)

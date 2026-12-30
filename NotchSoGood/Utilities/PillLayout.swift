@@ -24,6 +24,13 @@ enum PillLayout {
     /// Ceiling for the whole drop-down, footer included (the panel's size).
     static let maxContentHeight: CGFloat = dropTopPad + maxListHeight + runwayFooter + dropBottomPad
 
+    /// The strip under the notch that says what you just answered.
+    static let receiptRow: CGFloat = 34
+    static let receiptRadius: CGFloat = 20
+    /// How far the pill's walls sit inside its frame (the notch's top fillets).
+    static let openWall: CGFloat = 9
+    static let closedWall: CGFloat = 6
+
     static let wingCollapsed: CGFloat = 56
     /// The pill's frame rate between events: smooth for breathing and reading
     /// (which only redraw when they visibly move); glances, tricks, reactions

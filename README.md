@@ -25,7 +25,7 @@ Meet **Peek**. Peek hangs off your MacBook's notch and watches Claude Code and C
 brew install --cask deepshal99/tap/notch-so-good
 ```
 
-That's it. No Xcode, no dependencies, no sign-up.
+That's it. No Xcode, no sign-up.
 
 Also works with:
 ```bash
@@ -41,6 +41,7 @@ curl -fsSL https://raw.githubusercontent.com/deepshal99/notch-so-good/main/get.s
 
 - **macOS 14+** (Sonoma or later). A MacBook with a notch is best; any Mac works.
 - **Claude Code** ([get it here](https://docs.anthropic.com/en/docs/claude-code)), **OpenAI Codex CLI**, or **Gemini CLI** (beta, watching only)
+- **Python 3** for the hooks. It comes with Apple's free Command Line Tools; if they're missing, the app offers to install them.
 - Approvals in the notch need Claude Code 2.0.45+; answering questions and plans needs 2.1.85+
 
 ---
@@ -52,13 +53,13 @@ curl -fsSL https://raw.githubusercontent.com/deepshal99/notch-so-good/main/get.s
 **Taps you when you're needed.** A finished task (with how many files it touched and whether the tests passed), an error, a usage heads-up: the notch opens into a card that says what happened and in which project. Click it to jump to the exact terminal tab, tmux pane included. Cards you're reading stay put; the rest leave on their own.
 
 **Answers from the notch.** When Claude Code would ask you something, the notch asks instead, and only then:
-- **Commands and edits:** the full command, or the file change in red and green, with Allow, Deny and *This session* (allow the same thing until the session ends). Risky commands are flagged. *Always allow* saves exactly the rule Claude Code suggests, for this project, and the card names it.
+- **Commands and edits:** the full command, or the file change in red and green, with Allow and Deny. *This session* allows the same thing until the session ends, *Always in this project* saves exactly the rule Claude Code suggests, and *Add a note* denies it and tells the agent what to do instead. Anything hard to undo is marked and asks for a second press.
 - **Questions:** Claude's options as buttons, one tap each, or type your own.
-- **Plans:** Approve, Auto-accept edits, or answer in the terminal.
+- **Plans:** Approve, Auto-accept edits, or ask for changes.
 - **Replies:** when Claude finishes, type your next message right on the card and it carries on. No trip to the terminal. (Claude Code 2.1.287+.)
-- **All from the keyboard:** ⌃⌥ plus A allow, D deny, S this session, 1–6 an option, R reply, N next card, O open the terminal. Only while a card is up.
+- **All from the keyboard:** ⌃⌥ plus A allow, D deny, S this session, 1–6 an option, R reply, N next card, O open the terminal. Hold ⌃⌥ to see them on the card. Only while a card is up.
 
-It never approves anything you didn't click. Leave a card alone and Claude asks in the terminal as usual.
+It never approves anything you didn't click. Cards show over full-screen apps too, and Claude Code's approvals wait up to an hour (2.1.287+; everything else waits two minutes). If one runs out, the agent asks in its own window as usual and the notch nudges you once.
 
 **Keeps every session straight.** Running five agents? Hover the pill to see them all, each with its own colour, what it's working on, how far through its plan it is and how long it's been going. If two of them edit the same file, the notch tells you before one undoes the other.
 
@@ -66,46 +67,30 @@ It never approves anything you didn't click. Leave a card alone and Claude asks 
 
 **Has style.** Six finishes for Peek, most in a few colours: Neon, Obsidian (black, midnight, plum, forest), Porcelain (white, sage, blush, sky), Gold (gold, rose, white gold), Balloon (hot pink, sky, lemon, lilac) and Gummy (cherry, lime, tangerine). Neon glows in the colour of what's happening, so you can read the state from the outline alone.
 
-**Stays out of the way.** No Dock icon, no window, 1–2% of one core while agents work and none when they don't. Over a full-screen app only what needs you shows; sound can be blockers-only; and it can hide from screen sharing. Hooks install themselves and leave yours alone. Settings → About shows a health check of every connection.
+**Stays out of the way.** No Dock icon, no window, a few percent of one core while agents work and none when they don't. Over a full-screen app only what needs you shows; sound can be blockers-only; and it can hide from screen sharing. Switch off any agent you don't want watched. Hooks install themselves and leave yours alone. Settings → About shows a health check of every connection.
 
 ---
 
-## What's new in 4.9.0
+## What's new in 4.12.0
 
-- **Practice run.** First launch is a 30-second tour in the notch: allow one, answer one, reply to one.
-- **Context meter.** Sessions past half full show how full they are, with one heads-up before a known window fills.
-- **Never stale.** Cards answered in Conductor, VS Code or Claude's desktop app close in the notch too; hooks put themselves back if something removes them.
-- **Ghostty.** Jump straight to the session's terminal (1.3+).
+- **Full-screen apps.** Approvals open over whatever is in front, instead of waiting on your desktop.
+- **Plainer cards.** "Claude wants to edit store.ts", the command in code type, one clear pair of buttons.
+- **Deny with a note.** Tell the agent what to do instead. Plans can go back with changes too.
+- **Nothing slips by.** Claude Code's approvals wait an hour, a session you haven't looked at stays marked, and a small receipt shows what you just answered.
+- **A livelier Peek.** Nods when you allow, shakes its head when you deny.
+- **Simpler menu and Settings,** with a switch for each agent and quiet for an hour.
 
-## What's new in 4.8.0
-
-- **Reply from the notch.** When Claude finishes, type your next message on the card and it carries on. No trip to the terminal.
-- **Allow for this session.** One click (or ⌃⌥S) allows the same thing until the session ends; nothing is saved to your settings.
-- **Keyboard first.** ⌃⌥1–6 picks an option, ⌃⌥R replies, ⌃⌥N moves to the next waiting card, ⌃⌥O opens the terminal.
-- **Plan progress.** Sessions show "Step 2 of 5" while working through a plan.
-- **Agent radar.** Two sessions editing the same file get a heads-up before one undoes the other.
-
-## What's new in 4.7.0
-
-- **Answer from the notch.** Approvals now come from Claude Code's and Codex's own permission hooks, so a card appears exactly when the agent would ask. Questions and plans can be answered there too.
-- **See what you approve.** The full command, never a shortened one; file edits as a diff; *Always allow* saves Claude's own suggested rule for this project, named on the card.
-- **Updates itself.** New versions download quietly and wait for a restart, from the notch or the menu.
-- **Sharper.** Finished cards show files edited and test results; jump to the exact tab (Terminal, iTerm2) and tmux pane; usage that's out of date says so, and "usage is back" when a window resets.
-- **Quieter.** Nothing but blockers over full-screen apps, sound for blockers only if you like, and a resting pill that's half as busy.
-- **Gemini CLI** (beta): sessions, tools and finished turns in the notch.
-- **Peek** has a new icon, tricks between tasks, and a doze when things go quiet.
-
-Full history in [Releases](https://github.com/deepshal99/notch-so-good/releases).
+Full history in the [changelog](https://notchsogood.com/changelog).
 
 ## How it works
 
-Notch So Good uses [Claude Code's hook system](https://docs.anthropic.com/en/docs/claude-code/hooks) (and Codex's and Gemini's). A small Python bridge sends events over a local Unix socket that only your user can talk to. When the agent is about to ask for permission, the hook waits for your answer from the notch. Your code and prompts never leave your Mac.
+Notch So Good uses [Claude Code's hook system](https://docs.anthropic.com/en/docs/claude-code/hooks) (and Codex's and Gemini's). A small Python bridge sends events over a local Unix socket that only your user can talk to. When the agent is about to ask for permission, the hook waits for your answer from the notch. Your code, prompts and commands stay on your Mac.
 
 ```
   Claude starts    →  Peek peeks out of the notch
   Claude works     →  Peek reads along, the usage ring fills
   Claude asks      →  the notch opens with the question
-  Claude needs ok  →  Allow / Always allow / Deny in the notch
+  Claude needs ok  →  Allow / Deny in the notch
   Claude is done   →  a finished card, Peek smiles
 ```
 
@@ -119,11 +104,16 @@ Notch So Good asks you only about what Claude Code would ask you about: it liste
 
 Automatic. New versions download in the background and wait for you: click **Restart** in the notch or the menu (or just quit the app). The first time, macOS may ask to let Notch So Good update apps; allow it once. Homebrew users can also `brew upgrade notch-so-good`.
 
-Releases are signed with the project's own update key and certificate. Notch So Good isn't notarized by Apple, so the installers clear the download flag for you.
+Releases are signed with the project's own update key and certificate. Notch So Good isn't notarized by Apple, so the installers clear the download flag for you. If you download the zip yourself, macOS asks once: System Settings → Privacy & Security → Open Anyway.
 
 ### Privacy
 
-Optional, anonymous counts (Aptabase): installed, open today, used with an agent today. No identifiers, no paths, no prompts, no commands. Turn it off in **Settings → About**.
+Your code, prompts and commands stay on your Mac. The app talks to three places:
+- **Anthropic and OpenAI,** for how much usage you have left, with the logins Claude Code and Codex already keep on your Mac.
+- **GitHub,** for updates.
+- **Aptabase,** for optional anonymous counts: installed, open today, used with an agent today, a card answered (allow, deny, plan, answer or reply), restarted into an update. No identifiers, no paths, no prompts, no commands. Turn it off in **Settings → About**.
+
+The long version: [notchsogood.com/privacy](https://notchsogood.com/privacy).
 
 ## Uninstall
 

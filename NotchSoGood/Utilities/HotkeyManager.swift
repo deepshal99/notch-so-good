@@ -61,6 +61,9 @@ final class HotkeyManager {
     /// Holds exactly these keys. If another app already owns a combination,
     /// registration fails quietly and the buttons still work.
     func arm(_ keys: Set<Key>) {
+        #if DEBUG
+        if StateCheck.isOn { return }
+        #endif
         for (key, ref) in registered where !keys.contains(key) {
             UnregisterEventHotKey(ref)
             registered[key] = nil

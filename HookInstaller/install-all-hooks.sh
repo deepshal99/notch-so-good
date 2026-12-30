@@ -1,37 +1,14 @@
 #!/bin/bash
-# Installs Notch So Good hooks for all supported AI coding agents
-set -e
+# Connects every agent on this Mac to Notch So Good. One failing doesn't stop
+# the others.
+DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+status=0
+found() { command -v "$1" >/dev/null 2>&1 || [ -d "$2" ]; }
 
-DIR="$(cd "$(dirname "$0")" && pwd)"
+if found claude "${CLAUDE_CONFIG_DIR:-$HOME/.claude}"; then bash "$DIR/install-hooks.sh" || status=$?
+else echo "Claude Code: not on this Mac"; fi
+bash "$DIR/install-codex-hooks.sh" || status=$?
+bash "$DIR/install-gemini-hooks.sh" || status=$?
 
-echo "Installing Notch So Good hooks..."
-echo ""
-
-# Claude Code
-if command -v claude &> /dev/null || [ -d "$HOME/.claude" ]; then
-    echo "→ Claude Code detected"
-    bash "$DIR/install-hooks.sh"
-    echo ""
-else
-    echo "· Claude Code not found (skipping)"
-fi
-
-# Codex CLI
-if command -v codex &> /dev/null || [ -d "$HOME/.codex" ]; then
-    echo "→ Codex CLI detected"
-    bash "$DIR/install-codex-hooks.sh"
-    echo ""
-else
-    echo "· Codex CLI not found (skipping)"
-fi
-
-# Gemini CLI (watching only)
-if command -v gemini &> /dev/null || [ -d "$HOME/.gemini" ]; then
-    echo "→ Gemini CLI detected"
-    bash "$DIR/install-gemini-hooks.sh"
-    echo ""
-else
-    echo "· Gemini CLI not found (skipping)"
-fi
-
-echo "Done! All detected agents are now connected to Notch So Good."
+[ "$status" -eq 0 ] && echo "Done. Open Notch So Good, then start a session."
+exit "$status"

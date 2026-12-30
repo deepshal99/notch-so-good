@@ -7,12 +7,19 @@ import Foundation
 /// `AskUserQuestion` (a multiple-choice question). Everything else reports:
 /// sessions starting and ending, prompts, tools, compaction, stops and errors.
 ///
-/// We never answer on the user's behalf. A request nobody answers, or one the
+/// An approval stays up as long as the agent waits (Claude Code shows its own
+/// prompt next to ours, so nothing is held back). We never answer on the user's behalf. A request nobody answers, or one the
 /// user hands back, gets no reply, and the agent shows its own prompt.
 class PermissionServer {
     static let shared = PermissionServer()
     /// One per user: /tmp is shared between accounts.
-    static let socketPath = "/tmp/notchsogood-\(getuid()).sock"
+    static let socketPath: String = {
+        #if DEBUG
+        // The state check's own, never the one the real hooks use.
+        if StateCheck.isOn, let own = ProcessInfo.processInfo.environment["NOTCHSOGOOD_SOCKET"] { return own }
+        #endif
+        return "/tmp/notchsogood-\(getuid()).sock"
+    }()
     /// Where hooks from before 4.7 send their events.
     static let legacySocketPath = "/tmp/notchsogood.sock"
 
@@ -20,7 +27,12 @@ class PermissionServer {
     /// receiving the events; this one stays quiet rather than steal them).
     private(set) var isListening = false
     /// When the last hook event arrived, for diagnostics.
-    private(set) var lastEventAt: Date?
+    var lastEventAt: Date? {
+        lock.lock()
+        defer { lock.unlock() }
+        return latestEvent
+    }
+    private var latestEvent: Date?
 
     private var serverSocket: Int32 = -1
     private var acceptSource: DispatchSourceRead?
@@ -37,6 +49,8 @@ class PermissionServer {
         let receivedAt: Date
         /// Fingerprint of the tool call (permission cards), to spot it running.
         var toolKey: String? = nil
+        /// When the hook stops waiting for us and the agent asks by itself.
+        var givesUpAt = Date.distantFuture
     }
 
     /// Pending permission requests indexed by request ID — supports concurrent requests
@@ -44,7 +58,7 @@ class PermissionServer {
     /// Sessions whose plan was approved with "Auto-accept": a plan's approval
     /// can't switch the mode itself, so the session's next file edit does
     /// (exactly what Claude Code's own "Yes, auto-accept edits" sets).
-    private var autoAcceptEdits: Set<String> = []
+    private var autoAcceptEdits: [String: Date] = [:]
     private static let editTools: Set<String> = ["Edit", "MultiEdit", "Write", "NotebookEdit"]
     private let lock = NSLock()
 
@@ -85,7 +99,7 @@ class PermissionServer {
 
     /// While a request waits, check once a second that its hook is still
     /// there. If the agent killed it (Escape, session closed), withdraw the
-    /// card at once instead of leaving it up for two minutes.
+    /// card at once instead of leaving it up.
     private func watchWaitingHook(pid: pid_t?, requestId: String) {
         guard let pid else { return }
         queue.asyncAfter(deadline: .now() + 1) { [weak self] in
@@ -95,7 +109,7 @@ class PermissionServer {
             self.lock.unlock()
             guard stillPending else { return }
             if kill(pid, 0) != 0 && errno == ESRCH {
-                self.timeoutRequest(requestId: requestId)
+                self.finish(requestId, as: .hookGone)
             } else {
                 self.watchWaitingHook(pid: pid, requestId: requestId)
             }
@@ -106,15 +120,11 @@ class PermissionServer {
 
     /// Every settings file the agent itself reads, in precedence order.
     ///
-    /// Project-local files matter: most people keep `permissions.allow` in the
-    /// repo's `.claude/settings.local.json`, and reading only the two global
-    /// files meant those rules were invisible here — so an already-allowed tool
-    /// still raised a prompt in the notch.
+    /// Only a fallback, for an event that doesn't say its mode.
     private static func settingsPaths(cwd: String?) -> [String] {
-        var paths = [
-            NSHomeDirectory() + "/.claude/settings.json",
-            NSHomeDirectory() + "/.claude/settings.local.json",
-        ]
+        let home = ProcessInfo.processInfo.environment["CLAUDE_CONFIG_DIR"].flatMap { $0.isEmpty ? nil : $0 }
+            ?? NSHomeDirectory() + "/.claude"
+        var paths = [home + "/settings.json", home + "/settings.local.json"]
         if let cwd, !cwd.isEmpty, cwd.hasPrefix("/") {
             paths.append(cwd + "/.claude/settings.json")
             paths.append(cwd + "/.claude/settings.local.json")
@@ -122,57 +132,45 @@ class PermissionServer {
         return paths
     }
 
-    struct ResolvedSettings {
-        var defaultMode: PermissionMode?
-        var allowRules: [String] = []
-    }
-
-    // Cache per working directory — avoids re-reading four files on every call.
-    private static var settingsCache: [String: (settings: ResolvedSettings, readAt: Date)] = [:]
+    // Cache per working directory, so four files aren't re-read on every event.
+    private static var settingsCache: [String: (mode: PermissionMode?, readAt: Date)] = [:]
     private static let settingsLock = NSLock()
     private static let cacheTTL: TimeInterval = 5
 
-    static func settings(cwd: String?) -> ResolvedSettings {
+    /// The permission mode Claude Code's settings start sessions in.
+    private static func defaultMode(cwd: String?) -> PermissionMode? {
         let key = cwd ?? "-"
 
         settingsLock.lock()
         if let hit = settingsCache[key], Date().timeIntervalSince(hit.readAt) < cacheTTL {
             settingsLock.unlock()
-            return hit.settings
+            return hit.mode
         }
         settingsLock.unlock()
 
-        var resolved = ResolvedSettings()
+        var found: PermissionMode?
         for path in settingsPaths(cwd: cwd) {
             guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
-            if let mode = PermissionMode.fromSettings(json) { resolved.defaultMode = mode }
-            if let perms = json["permissions"] as? [String: Any],
-               let allow = perms["allow"] as? [String] {
-                resolved.allowRules.append(contentsOf: allow)
-            }
+            if let mode = PermissionMode.fromSettings(json) { found = mode }
         }
 
         settingsLock.lock()
-        settingsCache[key] = (resolved, Date())
+        settingsCache[key] = (found, Date())
         settingsLock.unlock()
-        return resolved
-    }
-
-    static func invalidateSettingsCache() {
-        settingsLock.lock()
-        settingsCache.removeAll()
-        settingsLock.unlock()
+        return found
     }
 
     /// The mode to trust for an event: the live `permission_mode` the hook sent
     /// (authoritative — the user may have flipped it with shift-tab mid-session),
-    /// falling back to whatever settings declare as the default.
-    static func effectiveMode(payloadMode: String?, cwd: String?) -> PermissionMode {
+    /// falling back to what Claude Code's settings declare as the default.
+    /// Those are Claude's: another agent that doesn't say is on its standard mode.
+    static func effectiveMode(payloadMode: String?, cwd: String?, agent: String? = nil) -> PermissionMode {
         if let raw = payloadMode, !raw.isEmpty, let mode = PermissionMode(rawValue: raw) {
             return mode
         }
-        return settings(cwd: cwd).defaultMode ?? .standard
+        if let agent, agent != "claude" { return .standard }
+        return defaultMode(cwd: cwd) ?? .standard
     }
 
     // MARK: - Server lifecycle
@@ -194,7 +192,8 @@ class PermissionServer {
         }
         // A stale socket file from a crash, and the pre-4.7 shared path if it's ours.
         unlink(Self.socketPath)
-        if let owner = try? FileManager.default.attributesOfItem(atPath: Self.legacySocketPath)[.ownerAccountID] as? NSNumber,
+        if Self.socketPath.hasPrefix("/tmp/notchsogood-"),
+           let owner = try? FileManager.default.attributesOfItem(atPath: Self.legacySocketPath)[.ownerAccountID] as? NSNumber,
            owner.uint32Value == getuid() {
             unlink(Self.legacySocketPath)
         }
@@ -306,6 +305,9 @@ class PermissionServer {
         }
     }
 
+    /// Far more than any hook sends (its longest text is 20,000 characters).
+    private static let largestMessage = 4_000_000
+
     private func handleClient(_ clientSocket: Int32) {
         // Set non-blocking
         let flags = fcntl(clientSocket, F_GETFL)
@@ -315,29 +317,32 @@ class PermissionServer {
         var buffer = [UInt8](repeating: 0, count: 65536)
         var pollFd = pollfd(fd: clientSocket, events: Int16(POLLIN), revents: 0)
 
-        // Read with timeout — hooks send small JSON payloads
+        // The hook closes its writing end when it's done, so read to that. A
+        // pause isn't the end (a busy Mac, a long diff): only stop early if
+        // what's here already reads as a whole message.
         let startTime = Date()
-        while Date().timeIntervalSince(startTime) < 0.5 {
-            let pollResult = poll(&pollFd, 1, 50)
-
-            if pollResult > 0 && (pollFd.revents & Int16(POLLIN)) != 0 {
+        var parsed: [String: Any]?
+        while Date().timeIntervalSince(startTime) < 3 {
+            let pollResult = poll(&pollFd, 1, 100)
+            if pollResult > 0 {
                 let bytesRead = read(clientSocket, &buffer, buffer.count)
                 if bytesRead > 0 {
                     allData.append(contentsOf: buffer[0..<bytesRead])
-                } else if bytesRead == 0 {
-                    break // EOF — sender closed write end
-                } else if errno != EAGAIN && errno != EWOULDBLOCK {
+                    if allData.count > Self.largestMessage { break }
+                } else if bytesRead == 0 || (errno != EAGAIN && errno != EWOULDBLOCK) {
                     break
                 }
             } else if pollResult == 0 {
-                if !allData.isEmpty { break }
-            } else {
+                guard !allData.isEmpty else { continue }
+                parsed = try? JSONSerialization.jsonObject(with: allData) as? [String: Any]
+                if parsed != nil { break }
+            } else if errno != EINTR {
                 break
             }
         }
 
-        guard !allData.isEmpty,
-              let json = try? JSONSerialization.jsonObject(with: allData) as? [String: Any] else {
+        guard allData.count <= Self.largestMessage,
+              let json = parsed ?? (try? JSONSerialization.jsonObject(with: allData) as? [String: Any]) else {
             close(clientSocket)
             return
         }
@@ -349,12 +354,13 @@ class PermissionServer {
         let eventTime = (json["at"] as? Double).map { Date(timeIntervalSince1970: $0) } ?? Date()
         let sourceBundleId = Self.bundleId(from: json)
         let agentPid = Self.peer(of: clientSocket)?.agent
-        let modeRaw = json["permission_mode"] as? String
-        let mode = Self.effectiveMode(payloadMode: modeRaw, cwd: cwd)
         // Which agent: on every event, so a session first seen mid-flight is
         // labelled right (only SessionStart used to carry it).
         let agent = NotchNotification.nonEmpty(json["source_app"] as? String).flatMap { $0.contains(".") ? nil : $0 }
-        lastEventAt = Date()
+        let mode = Self.effectiveMode(payloadMode: json["permission_mode"] as? String, cwd: cwd, agent: agent)
+        lock.lock()
+        latestEvent = Date()
+        lock.unlock()
 
         switch event {
         case "PermissionRequest":
@@ -369,7 +375,7 @@ class PermissionServer {
         case "PostToolUse":
             close(clientSocket)
             // The tool ran: if its card is still up, it was answered elsewhere.
-            if let key = json["tool_key"] as? String { resolvedElsewhere(sessionId: sessionId, toolKey: key) }
+            if let key = json["tool_key"] as? String { resolvedElsewhere(sessionId: sessionId, toolKey: key, before: eventTime) }
             if let context = json["context"] as? [String: Any], let used = context["used"] as? Int, let window = context["window"] as? Int {
                 let known = context["known"] as? Bool ?? false
                 DispatchQueue.main.async {
@@ -404,6 +410,7 @@ class PermissionServer {
         case "Interrupt":
             // Codex: Esc on a running turn. It's waiting for you now.
             close(clientSocket)
+            forgetAutoAccept(sessionId: sessionId)
             DispatchQueue.main.async {
                 NotificationManager.shared.handleInterrupt(sessionId: sessionId)
             }
@@ -438,6 +445,7 @@ class PermissionServer {
         case "SessionEnd":
             close(clientSocket)
             cancelReply(sessionId: sessionId)
+            forgetAutoAccept(sessionId: sessionId)
             resolvedElsewhere(sessionId: sessionId, before: eventTime)
             DispatchQueue.main.async {
                 NotificationManager.shared.endSession(sessionId: sessionId)
@@ -452,11 +460,7 @@ class PermissionServer {
                     NotificationManager.shared.updateContext(sessionId: sessionId, used: used, window: window, known: known)
                 }
             }
-            if let sessionId {
-                lock.lock()
-                autoAcceptEdits.remove(sessionId)
-                lock.unlock()
-            }
+            forgetAutoAccept(sessionId: sessionId)
             let message = json["last_assistant_message"] as? String ?? "Task completed"
             // A helper another agent launched (codex exec under Claude) isn't
             // the job finishing: its parent will say when that's done.
@@ -522,12 +526,17 @@ class PermissionServer {
                     title: title,
                     sessionId: sessionId
                 )
-                NotificationManager.shared.handleNotification(notification)
+                if notifType == "idle_prompt" {
+                    NotificationManager.shared.handleIdlePrompt(notification)
+                } else {
+                    NotificationManager.shared.handleNotification(notification)
+                }
             }
 
         case "UserPromptSubmit":
             close(clientSocket)
             cancelReply(sessionId: sessionId)          // they answered in the terminal
+            forgetAutoAccept(sessionId: sessionId)     // a new turn, a new say
             resolvedElsewhere(sessionId: sessionId, before: eventTime)
             DispatchQueue.main.async {
                 NotificationManager.shared.handleUserPromptSubmit(
@@ -567,13 +576,14 @@ class PermissionServer {
         let sessionId = NotchNotification.nonEmpty(json["session_id"] as? String)
         let cwd = NotchNotification.nonEmpty(json["cwd"] as? String)
         let agentPid = Self.peer(of: clientSocket)?.agent
-        let mode = Self.effectiveMode(payloadMode: json["permission_mode"] as? String, cwd: cwd)
+        let mode = Self.effectiveMode(payloadMode: json["permission_mode"] as? String, cwd: cwd, agent: agent)
         if json["decision_needed"] as? Bool == false {
             close(clientSocket)
         } else {
             sendSocketResponse(clientSocket: clientSocket, body: "{\"decision\":\"defer\"}")
         }
         let detail = toolInput.isEmpty ? nil : String(toolInput.prefix(60))
+        let eventTime = (json["at"] as? Double).map { Date(timeIntervalSince1970: $0) } ?? Date()
         DispatchQueue.main.async {
             NotificationManager.shared.adoptSession(sessionId: sessionId, cwd: cwd, sourcePid: agentPid, sourceApp: agent)
             NotificationManager.shared.handlePreToolUse(
@@ -582,7 +592,8 @@ class PermissionServer {
                 toolDetail: detail,
                 cwd: cwd,
                 sourcePid: agentPid,
-                permissionMode: mode
+                permissionMode: mode,
+                at: eventTime
             )
         }
     }
@@ -591,14 +602,11 @@ class PermissionServer {
 
     private func handlePermissionRequest(json: [String: Any], clientSocket: Int32, agent: String?) {
         let toolName = json["tool_name"] as? String ?? "Unknown"
-        if Self.editTools.contains(toolName), let sid = NotchNotification.nonEmpty(json["session_id"] as? String) {
-            lock.lock()
-            let autoAccept = autoAcceptEdits.remove(sid) != nil
-            lock.unlock()
-            if autoAccept {
-                sendSocketResponse(clientSocket: clientSocket, body: #"{"decision":"allow","mode":"acceptEdits"}"#)
-                return
-            }
+        if Self.editTools.contains(toolName), let sid = NotchNotification.nonEmpty(json["session_id"] as? String),
+           takeAutoAccept(sessionId: sid, path: (json["tool_input"] as? String)?.components(separatedBy: "\n").first,
+                          cwd: json["cwd"] as? String) {
+            sendSocketResponse(clientSocket: clientSocket, body: #"{"decision":"allow","mode":"acceptEdits"}"#)
+            return
         }
         let interaction: CardInteraction
         var detail = json["tool_input"] as? String
@@ -610,8 +618,40 @@ class PermissionServer {
         } else {
             interaction = .permission(always: nil)
         }
+        let facts = RequestFacts(
+            sessionLabel: NotchNotification.nonEmpty(json["session_label"] as? String),
+            cut: max(0, json["cut"] as? Int ?? 0),
+            unsandboxed: json["unsandboxed"] as? Bool ?? false,
+            replacesFile: json["replaces"] as? Bool ?? false
+        )
         hold(json: json, clientSocket: clientSocket, agent: agent, toolName: toolName, interaction: interaction,
-             detail: detail, description: json["description"] as? String)
+             detail: detail, description: json["description"] as? String, facts: facts)
+    }
+
+    // MARK: - "Auto-accept" on a plan
+
+    /// Approving a plan with "Auto-accept" can't change the mode there and
+    /// then, so the plan's first file edit carries it: allowed, and the session
+    /// switched to accepting edits. Only inside the project, only soon after,
+    /// and only in the same turn; anything else asks as usual.
+    private func takeAutoAccept(sessionId: String, path: String?, cwd: String?) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let since = autoAcceptEdits[sessionId] else { return false }
+        guard Date().timeIntervalSince(since) < 30 * 60 else {
+            autoAcceptEdits.removeValue(forKey: sessionId)
+            return false
+        }
+        guard let path, let cwd, ProjectFile.isOrdinary(path, in: cwd) else { return false }
+        autoAcceptEdits.removeValue(forKey: sessionId)
+        return true
+    }
+
+    private func forgetAutoAccept(sessionId: String?) {
+        guard let sessionId else { return }
+        lock.lock()
+        autoAcceptEdits.removeValue(forKey: sessionId)
+        lock.unlock()
     }
 
     private func handleQuestion(json: [String: Any], clientSocket: Int32, agent: String?) {
@@ -622,21 +662,25 @@ class PermissionServer {
              interaction: .question(Array(questions.prefix(4))), detail: nil, description: nil)
     }
 
+    /// How long a card waits when the hook doesn't say (hooks before 4.12).
+    static var defaultWait: TimeInterval = 120
+
     /// Keep the hook's connection open and put the card up. The answer (or a
-    /// hand-back, or the 2-minute timeout) closes it.
+    /// hand-back, or the end of the hook's patience) closes it.
     private func hold(json: [String: Any], clientSocket: Int32, agent: String?, toolName: String,
-                      interaction: CardInteraction, detail: String?, description: String?) {
+                      interaction: CardInteraction, detail: String?, description: String?, facts: RequestFacts = RequestFacts()) {
         let sessionId = NotchNotification.nonEmpty(json["session_id"] as? String)
         let cwd = NotchNotification.nonEmpty(json["cwd"] as? String)
         let peer = Self.peer(of: clientSocket)
-        let mode = Self.effectiveMode(payloadMode: json["permission_mode"] as? String, cwd: cwd)
+        let mode = Self.effectiveMode(payloadMode: json["permission_mode"] as? String, cwd: cwd, agent: agent)
         let requestId = UUID().uuidString
+        let wait = (json["wait"] as? NSNumber).map { min(max($0.doubleValue, 1), 6 * 3600) } ?? Self.defaultWait
 
         lock.lock()
         pendingRequests[requestId] = PendingRequest(
             id: requestId, toolName: toolName, interaction: interaction,
             sessionId: sessionId, clientSocket: clientSocket, receivedAt: Date(),
-            toolKey: json["tool_key"] as? String
+            toolKey: json["tool_key"] as? String, givesUpAt: Date().addingTimeInterval(wait)
         )
         lock.unlock()
 
@@ -647,54 +691,59 @@ class PermissionServer {
             )
             NotificationManager.shared.showWaitingCard(
                 requestId: requestId, toolName: toolName, interaction: interaction,
-                detail: detail, description: description, sessionId: sessionId
+                detail: detail, description: description, sessionId: sessionId, facts: facts
             )
         }
 
-        queue.asyncAfter(deadline: .now() + 120) { [weak self] in
-            self?.timeoutRequest(requestId: requestId)
+        queue.asyncAfter(deadline: .now() + wait) { [weak self] in
+            self?.finish(requestId, as: .timedOut)
         }
         watchWaitingHook(pid: peer?.hook, requestId: requestId)
     }
 
     // MARK: - Replies (a finished session listening for the notch)
 
-    private var replyWaiters: [String: Int32] = [:]
+    /// The listener for each session. Told apart by `id`, not by its socket:
+    /// the system hands a closed socket's number straight to the next one.
+    private var replyWaiters: [String: (id: UUID, socket: Int32)] = [:]
 
     private func holdReply(sessionId: String?, clientSocket: Int32, hookPid: pid_t?) {
         guard let sid = sessionId else { close(clientSocket); return }
+        let id = UUID()
         lock.lock()
-        let previous = replyWaiters.updateValue(clientSocket, forKey: sid)
+        let previous = replyWaiters.updateValue((id, clientSocket), forKey: sid)
         lock.unlock()
-        if let previous { close(previous) }
+        if let previous { close(previous.socket) }
         DispatchQueue.main.async { Replies.shared.listening.insert(sid) }
-        watchReplyHook(pid: hookPid, sessionId: sid, socket: clientSocket)
+        watchReplyHook(pid: hookPid, sessionId: sid, id: id)
     }
 
     /// The hook dies with its session (or Claude Code times it out): stop
     /// offering a reply as soon as it's gone.
-    private func watchReplyHook(pid: pid_t?, sessionId: String, socket: Int32) {
+    private func watchReplyHook(pid: pid_t?, sessionId: String, id: UUID) {
         guard let pid else { return }
         queue.asyncAfter(deadline: .now() + 3) { [weak self] in
             guard let self else { return }
             self.lock.lock()
-            let current = self.replyWaiters[sessionId] == socket
+            let current = self.replyWaiters[sessionId]?.id == id
             self.lock.unlock()
             guard current else { return }
             if kill(pid, 0) != 0 && errno == ESRCH {
-                self.cancelReply(sessionId: sessionId)
+                self.cancelReply(sessionId: sessionId, id: id)
             } else {
-                self.watchReplyHook(pid: pid, sessionId: sessionId, socket: socket)
+                self.watchReplyHook(pid: pid, sessionId: sessionId, id: id)
             }
         }
     }
 
-    func cancelReply(sessionId: String?) {
+    /// Stop listening. With an id, only if that listener is still the one.
+    func cancelReply(sessionId: String?, id: UUID? = nil) {
         guard let sid = sessionId else { return }
         lock.lock()
-        let socket = replyWaiters.removeValue(forKey: sid)
+        guard id == nil || replyWaiters[sid]?.id == id else { lock.unlock(); return }
+        let waiter = replyWaiters.removeValue(forKey: sid)
         lock.unlock()
-        if let socket { close(socket) }
+        if let waiter { close(waiter.socket) }
         DispatchQueue.main.async { Replies.shared.listening.remove(sid) }
     }
 
@@ -702,7 +751,7 @@ class PermissionServer {
     @discardableResult
     func sendReply(sessionId: String, text: String) -> Bool {
         lock.lock()
-        let socket = replyWaiters.removeValue(forKey: sessionId)
+        let socket = replyWaiters.removeValue(forKey: sessionId)?.socket
         lock.unlock()
         DispatchQueue.main.async { Replies.shared.listening.remove(sessionId) }
         guard let socket else { return false }
@@ -714,21 +763,23 @@ class PermissionServer {
 
     // MARK: - Answers
 
-    func respond(requestId: String, response: CardResponse) {
+    /// False if the request was already over when the answer came.
+    @discardableResult
+    func respond(requestId: String, response: CardResponse) -> Bool {
         guard let reply = response.reply else {
             handOffToTerminal(requestId: requestId)
-            return
+            return true
         }
         lock.lock()
         guard let request = pendingRequests.removeValue(forKey: requestId) else {
             lock.unlock()
-            return
+            return false
         }
         lock.unlock()
 
         if case .approvePlan(acceptEdits: true) = response, let sid = request.sessionId {
             lock.lock()
-            autoAcceptEdits.insert(sid)
+            autoAcceptEdits[sid] = Date()
             lock.unlock()
         }
         let body = (try? JSONSerialization.data(withJSONObject: reply)).flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
@@ -739,7 +790,7 @@ class PermissionServer {
             switch response {
             case .allow, .allowSession, .allowAlways: kind = "approve"
             case .deny: kind = "deny"
-            case .approvePlan: kind = "plan"
+            case .approvePlan, .revisePlan: kind = "plan"
             case .answer: kind = "answer"
             case .handOff: kind = "terminal"
             }
@@ -749,9 +800,10 @@ class PermissionServer {
             NotificationManager.shared.permissionResolved(sessionId: request.sessionId)
             NotificationManager.shared.windowController.showNextQueuedPermission()
         }
+        return true
     }
 
-    /// Get count of pending permission requests (for queue management)
+    /// Requests waiting on the user, across every session.
     var pendingCount: Int {
         lock.lock()
         defer { lock.unlock() }
@@ -789,16 +841,33 @@ class PermissionServer {
             .filter { before == nil || $0.receivedAt < before! }
             .map(\.id)
         lock.unlock()
-        stale.forEach(timeoutRequest)
+        stale.forEach { finish($0, as: .elsewhere) }
     }
 
     /// Give up on answering from the notch: the hook gets no decision, so
     /// Claude Code falls back to its normal prompt in the terminal.
     func handOffToTerminal(requestId: String) {
-        timeoutRequest(requestId: requestId)
+        finish(requestId, as: .handedOff)
     }
 
-    private func timeoutRequest(requestId: String) {
+    /// The agent has already dropped this request (Esc): take its card away.
+    func withdraw(requestId: String) {
+        finish(requestId, as: .elsewhere)
+    }
+
+    /// Why a card went without an answer from the notch.
+    private enum Ending {
+        /// The user sent it to the terminal, or its cards are switched off.
+        case handedOff
+        /// Nobody answered in time: the agent is asking in its own prompt.
+        case timedOut
+        /// The agent stopped the hook (Esc, session closed, answered there).
+        case hookGone
+        /// The session got past it without us.
+        case elsewhere
+    }
+
+    private func finish(_ requestId: String, as ending: Ending) {
         lock.lock()
         guard let request = pendingRequests.removeValue(forKey: requestId) else {
             lock.unlock()
@@ -806,12 +875,16 @@ class PermissionServer {
         }
         lock.unlock()
 
-        // Close socket without response — hook outputs nothing, Claude Code uses normal flow
+        // No reply: the hook prints nothing and the agent uses its own prompt.
         close(request.clientSocket)
 
+        // The hook gives up at the same moment we do, so whichever is noticed
+        // first, it's the same thing: still unanswered, now in the terminal.
+        let ranOut = ending == .timedOut || (ending == .hookGone && Date() > request.givesUpAt.addingTimeInterval(-3))
         DispatchQueue.main.async {
             NotificationManager.shared.windowController.dismissPermission(requestId: requestId)
-            NotificationManager.shared.permissionResolved(sessionId: request.sessionId)
+            NotificationManager.shared.permissionResolved(sessionId: request.sessionId,
+                                                          stillWaitingInTerminal: ranOut || ending == .handedOff)
         }
     }
 
@@ -822,7 +895,15 @@ class PermissionServer {
         }
         data.withUnsafeBytes { bytes in
             guard let base = bytes.baseAddress else { return }
-            _ = write(clientSocket, base, data.count)
+            // The socket doesn't block, so a long answer can take a few goes.
+            var sent = 0
+            while sent < data.count {
+                let n = write(clientSocket, base + sent, data.count - sent)
+                if n > 0 { sent += n; continue }
+                guard n < 0, errno == EAGAIN || errno == EINTR else { break }
+                var ready = pollfd(fd: clientSocket, events: Int16(POLLOUT), revents: 0)
+                if poll(&ready, 1, 1000) <= 0 { break }
+            }
         }
         close(clientSocket)
     }

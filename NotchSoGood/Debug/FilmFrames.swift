@@ -19,6 +19,8 @@ enum FilmFrames {
         let kind: String?, finish: String, motion: String?
         let warm: Double?                 // seconds the puppet lives before frame 0
         let timeScale: Double?            // >1 plays the puppet slower (1.1 = 10% slower)
+        let flat: Bool?                   // silhouette white, eyes black, no shading (for flat 2D marks)
+        let tone: String?                 // one of the finish's tones (CharacterFinish.tones)
         let states: [Key]                 // frame → state
         let tricks: [TrickKey]?           // frame → one of Peek's tricks (may be negative: started during warm-up)
         let frames: [Frame]
@@ -117,8 +119,9 @@ enum FilmFrames {
             if let v = fr.think { P.think = v }
 
             let vp = CharacterViewport(size: [Float(clip.w), Float(clip.h)], center: [fr.cx, fr.cy], scale: fr.scale, notchY: fr.notchY ?? fr.cy)
-            var (u, pts) = puppet.uniforms(P, viewport: vp, finish: finish, time: t, gazeOverride: nil)
+            var (u, pts) = puppet.uniforms(P, viewport: vp, finish: finish, tone: finish.tones.first { $0.id == clip.tone }, time: t, gazeOverride: nil)
             u.c.w *= fr.aura ?? 0
+            if clip.flat == true { u.d.y = 1 }
             // Every uniform, for the Blender rig (render-space units, y up, origin at the grip pixel).
             let v4 = { (v: SIMD4<Float>) in [v.x, v.y, v.z, v.w] }
             poses.append([v4(u.resCenter), v4(u.a), v4(u.b), v4(u.c), v4(u.d), v4(u.pos), v4(u.pivot), v4(u.rot), v4(u.gazeEye),

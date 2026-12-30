@@ -13,8 +13,12 @@ The world's smallest coworker lives in your Mac's notch. A little 3D character (
 - Notch characters (Peek, Tail, Roost, Bubble) are signed-distance fields raymarched in a Metal shader (`NotchSoGood/Character/`), compiled from source at runtime because `swift build` doesn't compile `.metal` files. Choreography and Bubble's physics live in `CharacterEngine.swift`.
 - Debug builds can render offscreen snapshots: `.build/out/Products/Debug/NotchSoGood --snapshots <dir>` (runs alongside an installed copy, starts no servers)
 - Replies from the notch: Claude's Stop also runs a `Reply` hook with `asyncRewake` (2.1.287+) that waits up to an hour for text typed on the finished card; exit 2 with the text on stderr wakes Claude. Typing in the terminal (UserPromptSubmit) cancels it
-- Card shortcuts (`HotkeyManager`) are ⌃⌥ + A/D/S/1–6/R/N/O, registered only while a card that uses them is up; ⌃⌥R brings the app forward so the panel gets keys, then hands focus back
-- Claude Code / Codex CLI hook integration over a per-user Unix socket (`/tmp/notchsogood-<uid>.sock`). Approvals come from the agents' `PermissionRequest` hook; questions and plans from PreToolUse with `updatedInput`
+- Card shortcuts (`HotkeyManager`) are ⌃⌥ + A/D/S/1–6/R/N/O, registered only while a card that uses them is up; holding ⌃⌥ shows them on the card (`ShortcutHints`). ⌃⌥R brings the app forward so the panel gets keys, then hands focus back
+- Full-screen apps: a panel that has been around a while stops following into full-screen spaces, so every card gets a new `NotchPanel` and the pill's is renewed when the space changes (`checkSpaces`, `FullScreenSpace`). Don't go back to reusing one panel
+- Claude Code / Codex CLI hook integration over a per-user Unix socket (`/tmp/notchsogood-<uid>.sock`). Approvals come from the agents' `PermissionRequest` hook; questions and plans from PreToolUse with `updatedInput`. Claude shows its own prompt beside a waiting `PermissionRequest` hook, so approvals wait an hour; PreToolUse blocks, so those wait two minutes
+- Hook installs are `HookInstaller/agent_hooks.py` (the `.sh` files are thin wrappers). Codex trusts each hook by its exact text and place: never change the Codex command, order or timeout, or everyone has to approve the hooks again
+- `HookInstaller/test_app.py` runs the real app and the real hook on a private socket with see-through windows (`--statecheck`, `Debug/StateCheck.swift`), beside an installed copy. New card or session behaviour gets a test there
+- `site/changelog.html` and `site/privacy.html` are written by `site/dev/pages.py` (release.sh runs it). The privacy page, README and `Telemetry.swift` list what's sent: keep them the same
 - Updates: Sparkle with our own EdDSA key and a self-signed release certificate (no Apple Developer account); `release.sh` publishes
 
 ## Build
@@ -22,6 +26,7 @@ The world's smallest coworker lives in your Mac's notch. A little 3D character (
 bash build-app.sh        # builds .app bundle
 open NotchSoGood.app     # launch
 bash HookInstaller/install-all-hooks.sh  # install hooks for every detected agent
+bash run-tests.sh        # every check, about a minute
 ```
 
 ## Design Context
@@ -30,7 +35,7 @@ bash HookInstaller/install-all-hooks.sh  # install hooks for every detected agen
 Developers using Claude Code in their terminal. They tab away while Claude works and need a glanceable, delightful way to know when Claude needs them — without intrusive OS notifications. The notification appears at the notch and should feel native to macOS.
 
 ### Brand Voice
-**Weird, warm, technically precise.** The character is the personality: a character, not a mascot. Copy should be conversational and slightly absurd ("He has no chill") while the product itself is Apple-level polished. Never corporate. Never boring. The kind of tool you tell your friends about because it made you smile.
+**Weird, warm, technically precise.** The character is the personality: a character, not a mascot. Copy should be conversational and slightly absurd ("Peek has no chill") while the product itself is Apple-level polished. Never corporate. Never boring. The kind of tool you tell your friends about because it made you smile.
 
 ### Aesthetic Direction
 - **Primary reference:** Apple Dynamic Island — black, seamless notch integration, precise animations, feels like part of the hardware

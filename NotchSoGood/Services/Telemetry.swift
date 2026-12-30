@@ -2,7 +2,9 @@ import Foundation
 import Aptabase
 
 /// Anonymous counts, nothing more: how many people installed the app, how many
-/// had it open on a given day, and how many used it with an agent that day.
+/// had it open on a given day, how many used it with an agent that day, which
+/// way cards get answered (allow, deny, reply) and restarts into an update.
+/// Settings, the README and the site's privacy page list these: keep them true.
 ///
 /// - No identifiers of any kind (no install id, no user id), no file paths, no
 ///   project names, no prompts, no commands. Aptabase adds only the app

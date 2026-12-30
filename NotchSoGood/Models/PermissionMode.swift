@@ -33,18 +33,6 @@ enum PermissionMode: String, Codable, CaseIterable {
         }
     }
 
-    /// Tools this mode approves without asking.
-    func autoApproves(toolName: String) -> Bool {
-        if suppressesPrompts { return true }
-        if self == .acceptEdits { return Self.editTools.contains(toolName) }
-        return false
-    }
-
-    /// Tools `acceptEdits` covers — file mutations, nothing else.
-    private static let editTools: Set<String> = [
-        "Edit", "MultiEdit", "Write", "NotebookEdit",
-    ]
-
     /// Short label for the session row; nil for the mode that needs no callout.
     var badgeLabel: String? {
         switch self {
@@ -65,8 +53,9 @@ enum PermissionMode: String, Codable, CaseIterable {
             return mode
         }
         // Legacy / CLI-flag equivalents that mean "never ask".
+        // (`skipDangerousModePermissionPrompt` isn't one: it only skips the
+        // warning shown before bypass mode, and leaves the mode itself alone.)
         if json["dangerouslySkipPermissions"] as? Bool == true { return .bypassPermissions }
-        if json["skipDangerousModePermissionPrompt"] as? Bool == true { return .bypassPermissions }
         return nil
     }
 }

@@ -8,6 +8,10 @@ PermissionServer / NotificationManager path without needing hooks installed.
 
 Each check prints PASS/FAIL. Screenshots of the notch strip are written when
 --shots is given, for visual confirmation of what actually rendered.
+
+test_app.py is the everyday check: it runs beside an installed copy. This one is
+for what only the installed app can show, the real ⌃⌥ keys. It quits and reopens
+the app in /Applications and presses keys, so leave the Mac alone while it runs.
 """
 
 import argparse

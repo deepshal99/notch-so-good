@@ -62,7 +62,8 @@ KC_PASS="${RELEASE_KEYCHAIN_PASSWORD:-$(security find-generic-password -a "$USER
 security unlock-keychain -p "$KC_PASS" "$KEYCHAIN"
 security list-keychains -d user | grep -q notchsogood-release || \
     security list-keychains -d user -s $(security list-keychains -d user | tr -d '"') "$KEYCHAIN"
-bash run-tests.sh >/tmp/nsg-release-tests.log 2>&1 || fail "tests failed (see /tmp/nsg-release-tests.log)"
+# (GitHub's machines have no notch to test the app itself on.)
+bash run-tests.sh ${CI:+--no-app} >/tmp/nsg-release-tests.log 2>&1 || fail "tests failed (see /tmp/nsg-release-tests.log)"
 echo "  tests pass, keys present"
 
 # 2. Version ------------------------------------------------------------------
@@ -149,10 +150,12 @@ echo "  updates.xml and appcast.xml"
 # 5. Cask ---------------------------------------------------------------------
 sed -i '' -E "s/^  version \".*\"/  version \"$VERSION\"/; s/^  sha256 \".*\"/  sha256 \"$SHA256\"/" Casks/notch-so-good.rb
 
+python3 site/dev/pages.py "$VERSION"
+
 if [ "${DRY_RUN:-0}" = 1 ]; then
     step "Dry run: built, signed and fed; publishing skipped"
     git diff --stat
-    git checkout -- NotchSoGood/Info.plist npm/package.json appcast.xml Casks/notch-so-good.rb
+    git checkout -- NotchSoGood/Info.plist npm/package.json appcast.xml Casks/notch-so-good.rb site/changelog.html site/privacy.html site/sitemap.xml
     if git ls-files --error-unmatch updates.xml >/dev/null 2>&1; then git checkout -- updates.xml; else rm -f updates.xml; fi
     echo "  (changes undone; $ZIP left for inspection)"
     exit 0
@@ -160,11 +163,11 @@ fi
 
 # 6. Publish ------------------------------------------------------------------
 step "Publishing"
-git add NotchSoGood/Info.plist npm/package.json updates.xml appcast.xml Casks/notch-so-good.rb
+git add NotchSoGood/Info.plist npm/package.json updates.xml appcast.xml Casks/notch-so-good.rb site/changelog.html site/privacy.html site/sitemap.xml
 git commit -q -m "Release $VERSION"
-BRANCH=$(git branch --show-current)
-git push -q origin "$BRANCH"
-NOTES_MD=$(cat "$NOTES_FILE"; printf '\n\n**Install:** `brew install --cask deepshal99/tap/notch-so-good` · `npx notch-so-good`\n\nAlready on 4.7 or later? It updates itself. On an older version, install this one by hand once.')
+# Make the release commit reachable by GitHub before publishing the asset.
+git push -q origin "HEAD:refs/heads/release-$VERSION"
+NOTES_MD=$(cat "$NOTES_FILE"; printf '\n\n**Install:** `brew install --cask deepshal99/tap/notch-so-good` · `npx notch-so-good`\n\nAlready on 4.7 or later? It updates itself. On an older version, install this one by hand once.\n\nDownloading the zip? Apple hasn'\''t checked this app, so macOS asks once: System Settings → Privacy & Security → Open Anyway. Homebrew and npx skip that.')
 gh release create "v$VERSION" "$ZIP" -R "$REPO" --title "v$VERSION" --notes "$NOTES_MD" --target "$(git rev-parse HEAD)" >/dev/null
 echo "  GitHub release v$VERSION"
 # main last: this is what makes the update live for installed apps.

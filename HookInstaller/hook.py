@@ -6,7 +6,7 @@ Unix domain socket. For the events that need an answer (a permission request, a
 plan to approve, a question) it waits for the user's choice in the notch and
 translates it into the agent's own hook-output format.
 
-    usage: hook.py <EventName> [--agent claude|codex]
+    usage: hook.py <EventName> [--agent claude|codex|gemini]
 
 Design rules:
 
@@ -32,8 +32,14 @@ SOCKET_PATH = os.environ.get("NOTCHSOGOOD_SOCKET") or "/tmp/notchsogood-%d.sock"
 
 # Fire-and-forget events only need enough time to hand off a few hundred bytes.
 SEND_TIMEOUT = 2.0
-# Must stay under the app's own 120s pending-request timeout.
+# How long a card waits for an answer. Questions and plans hold the agent back
+# while they wait (its own dialog only opens once we give up), so two minutes.
 DECISION_TIMEOUT = 120.0
+# An approval costs nothing to leave up: Claude Code shows its own prompt right
+# away, next to our card, and takes whichever answer comes first.
+APPROVAL_TIMEOUT = 3500.0
+# ...checked on this version and later; older ones keep the two minutes.
+PARALLEL_SINCE = (2, 1, 287)
 # How long a finished session listens for a reply from the notch. The hook's
 # own timeout (set by the installer) is a little longer.
 REPLY_TIMEOUT = 3500.0
@@ -45,8 +51,9 @@ MAX_MESSAGE = 300
 # A closing message is cut after the app has read its markdown, so a link isn't halved.
 MAX_CLOSING = 1200
 # Shown in full on the card: the user must see exactly what they're approving.
-MAX_COMMAND = 4000
-MAX_PLAN = 4000
+# Past this the card says how much is missing, and asks twice.
+MAX_COMMAND = 20000
+MAX_PLAN = 20000
 
 # Test runners, for "tests passed / failed" on the finished card.
 TEST_COMMAND = re.compile(
@@ -201,6 +208,11 @@ def context_usage(payload):
                 pass
         if used <= 0:
             continue
+        # Newer versions say how big the window is.
+        window = payload.get("context_window")
+        size = window.get("context_window_size") if isinstance(window, dict) else None
+        if isinstance(size, int) and size > 0:
+            return {"used": used, "window": size, "known": True}
         hints = " ".join((claude_args(), os.environ.get("ANTHROPIC_MODEL", ""), settings_model(payload.get("cwd")))).lower()
         if "[1m]" in hints or used > 200000:
             return {"used": used, "window": 1000000, "known": True}
@@ -290,8 +302,43 @@ def allow_rules(suggestions):
     return rules
 
 
+SCOPES = {"userSettings": "all projects", "session": "this session"}
+
+
+def session_grants(suggestions):
+    """What "This session" can offer: Claude Code's own suggestions, kept until
+    the session ends. Returns the updates to send back and a plain label
+    ("file edits", "files in docs", "Bash(npm test)")."""
+    updates, labels = [], []
+    for entry in suggestions if isinstance(suggestions, list) else []:
+        if not isinstance(entry, dict):
+            continue
+        kind = entry.get("type")
+        if kind == "addRules" and entry.get("behavior") == "allow" and isinstance(entry.get("rules"), list):
+            labels.append(rule_label(entry))
+        elif kind == "setMode" and entry.get("mode") == "acceptEdits":
+            labels.append("file edits")
+        elif kind == "addDirectories" and isinstance(entry.get("directories"), list) and entry["directories"]:
+            names = [os.path.basename(str(d).rstrip("/")) or str(d) for d in entry["directories"]]
+            labels.append("files in " + ", ".join(names))
+        else:
+            continue
+        updates.append(dict(entry, destination="session"))
+    return updates, " and ".join(filter(None, labels))
+
+
+def always_label(rules):
+    """Every rule "Always allow" would save and where they go. When they'd go to
+    different places, each says so itself, so nothing is saved unseen."""
+    places = [str(entry.get("destination") or "") for entry in rules]
+    if len(set(places)) <= 1:
+        return "; ".join(filter(None, map(rule_label, rules))), (places[0] if places else "")
+    return "; ".join("%s in %s" % (rule_label(entry), SCOPES.get(place, "this project"))
+                     for entry, place in zip(rules, places) if rule_label(entry)), "mixed"
+
+
 def rule_label(entry):
-    """`Bash(npm test)` for the card, with where it'll be saved."""
+    """`Bash(npm test)` for the card."""
     parts = []
     for rule in entry.get("rules", []):
         if not isinstance(rule, dict):
@@ -302,57 +349,131 @@ def rule_label(entry):
     return ", ".join(parts)
 
 
+def capped(text, limit):
+    """The text to show, and how many characters of it aren't."""
+    return (text, 0) if len(text) <= limit else (text[:limit], len(text) - limit)
+
+
 def change_preview(tool_name, tool_input):
-    """For a file edit: the path, then the change as -/+ lines, so the card
-    shows exactly what will be written."""
+    """For a file edit: the path, then the whole change as -/+ lines, so the
+    card shows exactly what will be written."""
     if not isinstance(tool_input, dict):
         return None
     path = tool_input.get("file_path") or tool_input.get("notebook_path")
     if not isinstance(path, str) or not path:
         return None
+
     def lines(prefix, text):
-        if not isinstance(text, str) or not text:
-            return []
-        return [prefix + line for line in text.splitlines()[:60]]
+        return [prefix + line for line in text.splitlines()] if isinstance(text, str) else []
+
+    def edit(change):
+        everywhere = ["  every place this appears:"] if change.get("replace_all") else []
+        return everywhere + lines("- ", change.get("old_string")) + lines("+ ", change.get("new_string"))
+
     out = []
     if tool_name == "Edit":
-        out = lines("- ", tool_input.get("old_string")) + lines("+ ", tool_input.get("new_string"))
+        out = edit(tool_input)
     elif tool_name == "MultiEdit":
-        for edit in tool_input.get("edits") or []:
-            if isinstance(edit, dict):
-                out += lines("- ", edit.get("old_string")) + lines("+ ", edit.get("new_string"))
+        for change in tool_input.get("edits") or []:
+            if isinstance(change, dict):
+                out += edit(change)
     elif tool_name == "Write":
         out = lines("+ ", tool_input.get("content"))
     elif tool_name == "NotebookEdit":
-        out = lines("+ ", tool_input.get("new_source"))
-    return "\n".join([path] + out)[:MAX_COMMAND]
+        if tool_input.get("edit_mode") == "delete":
+            out = ["  deletes this cell"]
+        else:
+            out = lines("+ ", tool_input.get("new_source"))
+    else:
+        return None
+    return "\n".join([path] + out)
+
+
+def full_request(tool_name, tool_input):
+    """Everything the tool was asked to do, for the card: a shell command as it
+    is, a file change as a diff, anything else as one line per argument."""
+    preview = change_preview(tool_name, tool_input)
+    if preview is not None:
+        return preview
+    if not isinstance(tool_input, dict):
+        return "" if tool_input is None else str(tool_input)
+    if tool_name in ("Bash", "apply_patch"):
+        command = tool_input.get("command")
+        if isinstance(command, list):
+            command = " ".join(str(part) for part in command)
+        if isinstance(command, str) and command:
+            return command
+    if tool_name in ("WebFetch", "WebSearch") and isinstance(tool_input.get("url") or tool_input.get("query"), str):
+        return tool_input.get("url") or tool_input.get("query")
+
+    def shown(value):
+        if isinstance(value, str):
+            return value
+        try:
+            return json.dumps(value, ensure_ascii=False)
+        except Exception:
+            return str(value)
+
+    return "\n".join("%s: %s" % (key, shown(value)) for key, value in tool_input.items())
+
+
+def stays_open():
+    """Whether someone can still answer this session: an interactive terminal,
+    or an app that keeps Claude running and feeds it messages (Conductor, VS
+    Code). Not a one-shot `claude -p` in a script, which must never wait on us."""
+    if os.environ.get("CLAUDE_CODE_ENTRYPOINT", "cli") == "cli":
+        return True
+    args = claude_args()
+    return "--input-format" in args and "stream-json" in args
+
+
+def approval_wait(agent):
+    """How long an approval card can stay up."""
+    if agent != "claude":
+        return DECISION_TIMEOUT
+    version = claude_version()
+    return APPROVAL_TIMEOUT if version and version >= PARALLEL_SINCE else DECISION_TIMEOUT
 
 
 def handle_permission_request(payload, agent):
-    """The agent is about to ask for permission: ask in the notch instead."""
+    """The agent is about to ask for permission: ask in the notch too."""
     tool_name = str(payload.get("tool_name") or "")
     tool_input = payload.get("tool_input")
     if tool_name in ("ExitPlanMode", "AskUserQuestion"):
         # These need their answer through PreToolUse (see handle_interactive);
         # an allow here is ignored and the terminal dialog shows anyway.
         sys.exit(0)
+    if agent == "claude" and not stays_open():
+        sys.exit(0)
+    text, cut = capped(full_request(tool_name, tool_input), MAX_COMMAND)
+    wait = approval_wait(agent)
     event = base_event(payload, agent)
     event.update({
         "event": "PermissionRequest",
         "tool_name": tool_name,
-        "tool_input": change_preview(tool_name, tool_input) or tool_summary(tool_name, tool_input, MAX_COMMAND),
+        "tool_input": text,
         "tool_key": tool_key(tool_name, tool_input),
+        "wait": wait,
     })
+    if cut:
+        event["cut"] = cut
     if isinstance(tool_input, dict):
         description = tool_input.get("description")
-        if isinstance(description, str):
+        if tool_name == "Bash" and isinstance(description, str):
             event["description"] = description[:MAX_MESSAGE]
-    suggestions = allow_rules(payload.get("permission_suggestions")) if agent == "claude" else []
-    if suggestions:
-        event["always_label"] = "; ".join(filter(None, (rule_label(entry) for entry in suggestions)))
-        event["always_destination"] = str(suggestions[0].get("destination") or "")
+        if tool_input.get("dangerouslyDisableSandbox") is True:
+            event["unsandboxed"] = True
+        if tool_name == "Write" and isinstance(tool_input.get("file_path"), str):
+            event["replaces"] = os.path.exists(os.path.join(str(payload.get("cwd") or "/"), tool_input["file_path"]))
+    suggestions = payload.get("permission_suggestions") if agent == "claude" else None
+    rules = allow_rules(suggestions)
+    if rules:
+        event["always_label"], event["always_destination"] = always_label(rules)
+    grants, session_label = session_grants(suggestions)
+    if grants:
+        event["session_label"] = session_label
 
-    reply = send(event, wait=True)
+    reply = send(event, wait=True, timeout=wait)
     if not reply:
         sys.exit(0)
     decision = reply.get("decision")
@@ -361,11 +482,10 @@ def handle_permission_request(payload, agent):
         updates = []
         # Codex reserves updatedPermissions; only Claude gets rules or modes.
         if agent == "claude":
-            if reply.get("always") and suggestions:
-                updates.extend(suggestions)
-            elif reply.get("session") and suggestions:
-                # The same rules, kept for this session only.
-                updates.extend(dict(entry, destination="session") for entry in suggestions)
+            if reply.get("always") and rules:
+                updates.extend(rules)
+            elif reply.get("session") and grants:
+                updates.extend(grants)
             mode = reply.get("mode")
             if mode in ("default", "acceptEdits"):
                 updates.append({"type": "setMode", "mode": mode, "destination": "session"})
@@ -414,7 +534,7 @@ def handle_interactive(payload, agent):
     terminal dialog never appears; otherwise it shows as usual."""
     tool_name = str(payload.get("tool_name") or "")
     tool_input = payload.get("tool_input")
-    if agent != "claude" or not isinstance(tool_input, dict):
+    if agent != "claude" or not isinstance(tool_input, dict) or not stays_open():
         sys.exit(0)
     if tool_name == "ExitPlanMode":
         handle_plan(payload, agent, tool_input)
@@ -429,9 +549,21 @@ def handle_plan(payload, agent, tool_input):
     event.update({
         "event": "PermissionRequest",
         "tool_name": "ExitPlanMode",
-        "plan": plan[:MAX_PLAN] if isinstance(plan, str) else "",
+        "plan": plan if isinstance(plan, str) else "",
+        "wait": DECISION_TIMEOUT,
     })
+    event["plan"], cut = capped(event["plan"], MAX_PLAN)
+    if cut:
+        event["cut"] = cut
     reply = send(event, wait=True)
+    if reply and reply.get("decision") == "deny" and isinstance(reply.get("reason"), str) and reply["reason"].strip():
+        # Changes asked for on the card: Claude stays in plan mode and revises.
+        emit({"hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "deny",
+            "permissionDecisionReason": "The user read this plan and wants changes before you start. Stay in plan "
+                                        "mode, revise it and present it again. They said:\n\n" + reply["reason"].strip()[:4000],
+        }})
     if reply and reply.get("decision") == "allow":
         # Approving needs the plan echoed back as updatedInput. Auto-accept
         # edits can't ride on this answer; the app applies it to the next edit.
@@ -455,7 +587,8 @@ def handle_ask_user_question(payload, agent, tool_input, tool_name="AskUserQuest
         sys.exit(0)
     host = tool_name.split("__")[1] if is_host_question(tool_name) else ""
     event = base_event(payload, agent)
-    event.update({"event": "AskUserQuestion", "questions": questions, "tool_name": tool_name, "host": host})
+    event.update({"event": "AskUserQuestion", "questions": questions, "tool_name": tool_name, "host": host,
+                  "wait": DECISION_TIMEOUT})
     reply = send(event, wait=True)
     answers = reply.get("answers") if reply else None
     asked = [q["question"] for q in questions]
@@ -523,9 +656,9 @@ def claude_version():
             path = os.path.realpath(script.group(1)) if script else ""
         if "claude" not in path.lower():
             return None      # not Claude Code above us: don't guess
-    found = re.search(r"(\d+)\.(\d+)\.(\d+)", path)
+    found = None if path.endswith(".js") else version_in_path(path)
     if found:
-        return tuple(int(n) for n in found.groups())
+        return found
     if path.endswith(".js"):
         # npm install: the version is in the package next to cli.js.
         try:
@@ -541,6 +674,19 @@ def claude_version():
         except Exception:
             found = None
     return tuple(int(n) for n in found.groups()) if found else None
+
+
+def version_in_path(path):
+    """The version in `.../claude/versions/2.1.300` or `claude-code/2.1.300/...`.
+    Only folders below a "claude" one count: a node or app version earlier in
+    the path (`.nvm/versions/node/v22.3.0`) isn't Claude's."""
+    seen = False
+    for part in path.split("/"):
+        exact = re.match(r"^v?(\d+)\.(\d+)\.(\d+)$", part)
+        if seen and exact:
+            return tuple(int(n) for n in exact.groups())
+        seen = seen or "claude" in part.lower()
+    return None
 
 
 def claude_executable():
@@ -580,13 +726,7 @@ def can_reply(agent):
     if agent != "claude":
         return False
     version = claude_version()
-    if version is None or version < REWAKE_SINCE:
-        return False
-    entry = os.environ.get("CLAUDE_CODE_ENTRYPOINT", "cli")
-    if entry == "cli":
-        return True
-    args = claude_args()
-    return "--input-format" in args and "stream-json" in args
+    return version is not None and version >= REWAKE_SINCE and stays_open()
 
 
 def wait_for_reply(event):

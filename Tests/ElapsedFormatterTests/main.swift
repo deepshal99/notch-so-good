@@ -30,5 +30,9 @@ for (input, _, _) in cases {
         failures += 1
     }
 }
+for (input, want) in [(-5, "now"), (0, "now"), (59, "now"), (60, "1m"), (3599, "59m"), (3600, "1h"), (4082, "1h 8m"), (86399, "23h 59m"), (86400, "1d"), (200000, "2d")] {
+    let got = ElapsedFormatter.calm(input)
+    if got != want { failures += 1; print("FAIL \(input)s -> calm=\(got) (want \(want))") }
+}
 print(failures == 0 ? "\nAll formatter cases passed" : "\n\(failures) failures")
 exit(failures == 0 ? 0 : 1)

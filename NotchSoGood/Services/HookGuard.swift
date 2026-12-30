@@ -18,7 +18,7 @@ final class HookGuard {
     func start() {
         guard sources.isEmpty else { return }
         let home = NSHomeDirectory()
-        let claude = ProcessInfo.processInfo.environment["CLAUDE_CONFIG_DIR"].flatMap { $0.isEmpty ? nil : $0 } ?? home + "/.claude"
+        let claude = AgentLink.claude.folder
         // The folders (a file replaced or created) and the files (edited in place).
         for dir in [claude, home + "/.codex"] {
             if let source = watch(dir, onEvent: { [weak self] in self?.soon(); self?.watchFiles(claude: claude, home: home) }) {

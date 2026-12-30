@@ -8,10 +8,16 @@ struct IslandSessionRow: View {
     /// The repo it's listed under, when grouped: the header names the repo,
     /// so the row names only its own workspace (and nothing on the main checkout).
     var group: String? = nil
+    /// Opens a finished session's card again (nil when it has none).
+    var onReply: (() -> Void)? = nil
+
+    @ObservedObject private var replies = Replies.shared
+    @State private var hovered = false
 
     private var place: String? {
-        guard let group else { return session.projectName }
         let leaf = session.projectName.components(separatedBy: " / ").last ?? session.projectName
+        // "repo / workspace" when it fits whole; else the workspace, never a stub of both.
+        guard let group else { return session.projectName.count <= 24 ? session.projectName : leaf }
         return leaf == group ? nil : leaf
     }
 
@@ -27,6 +33,11 @@ struct IslandSessionRow: View {
                         .foregroundColor(Island.primary)
                         .lineLimit(1)
                         .truncationMode(session.taskTitle == nil ? .middle : .tail)
+                    if session.isUnread {
+                        Circle().fill(CharacterState.done.color).frame(width: 6, height: 6)
+                            .help("Finished, not opened yet")
+                            .accessibilityHidden(true)
+                    }
                     SessionRowParts.badges(for: session)
                 }
                 HStack(spacing: 0) {
@@ -47,19 +58,59 @@ struct IslandSessionRow: View {
                 .foregroundColor(Island.tertiary)
             }
             Spacer(minLength: 8)
-            SessionRowParts.trailing(session: session)
+            if hovered, let onReply {
+                RowButton(label: replies.listening.contains(session.id) && session.finished?.canReply == true ? "Reply" : "Read",
+                          action: onReply)
+            } else {
+                SessionRowParts.trailing(session: session)
+            }
         }
+        .contentShape(Rectangle())
+        .onHover { hovered = $0 }
+    }
+}
+
+/// A small button at the end of a session's row.
+struct RowButton: View {
+    let label: String
+    let action: () -> Void
+
+    @State private var hovered = false
+
+    var body: some View {
+        Button(action: action) {
+            Text(label)
+                .font(Island.caption.weight(.semibold))
+                .foregroundColor(Island.primary)
+                .padding(.horizontal, 10)
+                .frame(height: 22)
+                .background(Capsule().fill(hovered ? Color.white.opacity(0.2) : Island.control))
+                .contentShape(Capsule())
+        }
+        .buttonStyle(IslandPressStyle())
+        .onHover { hovered = $0 }
+        .animation(Island.press, value: hovered)
+        .help("\(label) in the notch")
     }
 }
 
 /// The pieces a session row is made of, shared with the grouped sub-rows.
 enum SessionRowParts {
+    static func line(for session: NotificationManager.SessionInfo) -> String {
+        switch session.status {
+        case .needsPermission where session.waitingInTerminal: return "Asking in its own window"
+        // What it said when it finished, so the list alone catches you up.
+        case .completed: return session.finished.map { "Done · \($0.message)" } ?? "Done"
+        case .needsInput, .needsPermission: return session.status.phaseLabel()
+        default:
+            // A plan under way says where it's up to; otherwise, the tool at hand.
+            return session.planLine ?? session.status.activityLine(toolName: session.activeToolName, toolDetail: session.activeToolDetail)
+        }
+    }
+
     static func activity(_ session: NotificationManager.SessionInfo, emphasised: Bool = false) -> some View {
         let waiting = session.status == .needsInput || session.status == .needsPermission
-        // A plan under way says where it's up to; otherwise, the tool at hand.
-        let line = (!waiting ? session.planLine : nil)
-            ?? session.status.activityLine(toolName: session.activeToolName, toolDetail: session.activeToolDetail)
-        return Text(line)
+        return Text(line(for: session))
             .font(emphasised ? Island.body.weight(.medium) : Island.detail)
             .foregroundColor(waiting ? CharacterState.need.color : (emphasised ? Color.white.opacity(0.82) : Island.secondary))
             .lineLimit(1)
@@ -95,13 +146,21 @@ enum SessionRowParts {
                 .foregroundColor(Island.tertiary)
                 .accessibilityLabel("\(progress.done) of \(progress.total) steps done")
             }
-            ElapsedText(since: session.startTime)
+            // Waiting on you: how long that's been, which is what matters now.
+            if let since = session.waitingSince {
+                ElapsedText(since: since, calm: true, color: CharacterState.need.color).help("Waiting this long")
+            } else if let finished = session.finished {
+                ElapsedText(since: finished.at, calm: true).help("Finished this long ago")
+            } else {
+                ElapsedText(since: session.startTime, calm: true).help("Running this long")
+            }
         }
     }
 
     static func accessibilityLabel(_ session: NotificationManager.SessionInfo) -> String {
-        let phase = session.status.activityLine(toolName: session.activeToolName, toolDetail: session.activeToolDetail)
-        let elapsed = ElapsedFormatter.precise(Int(Date().timeIntervalSince(session.startTime)))
+        let phase = line(for: session)
+        let elapsed = (session.waitingSince == nil ? "" : "waiting ")
+            + ElapsedFormatter.precise(Int(Date().timeIntervalSince(session.waitingSince ?? session.startTime)))
         var label = "\(session.taskTitle ?? session.projectName), \(session.agentSource.displayName), \(phase), \(elapsed)"
         if let mode = session.permissionMode.badgeLabel { label += ", \(mode) mode" }
         return label
@@ -130,14 +189,16 @@ struct IslandRowStyle: ButtonStyle {
 struct ElapsedText: View {
     let since: Date
     var compact = false
+    /// Minutes only ("4m"): for lists, where a ticking clock is noise.
+    var calm = false
     var font: Font = Island.numeric
     var color: Color = Island.tertiary
 
     var body: some View {
         // Precise times tick every second; compact ones (1h08m) only by the minute.
-        TimelineView(.periodic(from: .now, by: compact && Date().timeIntervalSince(since) >= 3600 ? 60 : 1)) { context in
+        TimelineView(.periodic(from: since, by: calm || (compact && Date().timeIntervalSince(since) >= 3600) ? 60 : 1)) { context in
             let seconds = Int(context.date.timeIntervalSince(since))
-            Text(compact ? ElapsedFormatter.compact(seconds) : ElapsedFormatter.precise(seconds))
+            Text(calm ? ElapsedFormatter.calm(seconds) : (compact ? ElapsedFormatter.compact(seconds) : ElapsedFormatter.precise(seconds)))
                 .font(font)
                 .foregroundColor(color)
                 .lineLimit(1)

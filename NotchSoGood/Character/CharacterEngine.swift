@@ -26,6 +26,11 @@ struct CharacterPose {
     var accent = SIMD3<Float>(1, 1, 1)
     var p = [Float](repeating: 0, count: 12)
     var drops: [SIMD4<Float>] = []                   // never blended
+    /// Peek's soft body, set by the puppet after everything else and never blended: how far
+    /// the belly trails sideways, how much weight has sunk to the bottom, and where a paw
+    /// that has let go has swung to.
+    var bend: Float = 0, pear: Float = 0
+    var dangle = SIMD2<Float>(0, 0)
 
     static func blend(_ a: CharacterPose, _ b: CharacterPose, _ k: Float) -> CharacterPose {
         func l(_ x: Float, _ y: Float) -> Float { x + (y - x)*k }
@@ -53,8 +58,21 @@ private func sstep(_ a: Float, _ b: Float, _ x: Float) -> Float { let v = clampf
 private func pop(_ t: Float, _ f: Float = 10, _ z: Float = 5) -> Float { t < 0 ? 1 : exp(-z*t)*cos(f*t) }
 private func hash(_ i: Float) -> Float { let x = sin(Double(i)*127.1 + 311.7)*43758.5453; return Float(x - floor(x)) }
 private func fmodPos(_ a: Float, _ b: Float) -> Float { let m = fmod(a, b); return m < 0 ? m + b : m }
-private func blinkAt(_ t: Float, _ period: Float = 3.7, _ dur: Float = 0.14) -> Float {
-    let k = fmodPos(t, period); return k < dur ? sin(.pi*k/dur) : 0
+/// A blink: the lid drops fast, rests a moment, and opens more slowly.
+private func blinkCurve(_ x: Float, _ dur: Float = 0.2) -> Float {
+    guard x > 0, x < dur else { return 0 }
+    let u = x/dur
+    return u < 0.34 ? sstep(0, 0.34, u) : 1 - sstep(0.42, 1, u)
+}
+private func blinkAt(_ t: Float, _ period: Float = 3.7) -> Float { blinkCurve(fmodPos(t, period)) }
+/// A smooth 0→1→0 swell lasting `dur`, with no kink at either end.
+private func swell(_ x: Float, _ dur: Float) -> Float {
+    guard x > 0, x < dur else { return 0 }
+    let s = sin(.pi*x/dur); return s*s
+}
+/// Breathing: a sine whose depth and pace drift a little, so no two breaths are the same.
+private func breath(_ t: Float, _ rate: Float, _ phase: Float = 0) -> Float {
+    sin(t*rate + phase + 0.35*sin(t*0.23 + phase))*(1 + 0.22*sin(t*0.37 + 1.3))
 }
 /// Irregular keystroke-like pulses, 0…1.
 private func taps(_ t: Float, _ rate: Float) -> Float {
@@ -96,8 +114,8 @@ private func bump(_ x: Float, _ dur: Float) -> Float { (x > 0 && x < dur) ? sin(
 private func lifeBlink(_ t: Float) -> Float {
     let per: Float = 4.2, i = floor(t/per), c = t - i*per
     let at = 0.5 + hash(i)*2.8
-    var b = bump(c - at, 0.15)
-    if hash(i + 41) > 0.72 { b = max(b, bump(c - at - 0.27, 0.15)) }
+    var b = blinkCurve(c - at)
+    if hash(i + 41) > 0.72 { b = max(b, blinkCurve(c - at - 0.3)) }
     return b
 }
 
@@ -119,7 +137,7 @@ private func fidget(_ t: Float) -> Float {
 
 // MARK: - Face (shared by every character)
 
-private func face(_ s: CharacterState, _ t: Float, _ P: inout CharacterPose) {
+private func face(_ s: CharacterState, _ t: Float, _ A: Float, _ P: inout CharacterPose) {
     P.accent = s.accent
     switch s {
     case .idle:
@@ -135,20 +153,39 @@ private func face(_ s: CharacterState, _ t: Float, _ P: inout CharacterPose) {
         P.blink = lifeBlink(t + 1.3)*(1 - P.think)
         P.eyeScale = 0.92; P.glow = 0.55 + 0.1*sin(t*2.5); P.rim = 0.4
     case .need:
-        P.eyeScale = 1.2; P.gaze = [0, -0.05]; P.glow = 0.85 + 0.15*sin(t*4); P.rim = 1.0 + 0.4*exp(-3*t)
-        P.blink = t > 2 ? blinkAt(t, 4.2) : 0
+        // eyes wide and on you; the light swells with each knock (see `knock`)
+        let k = knock(t)
+        P.eyeScale = 1.2 + 0.07*k; P.gaze = [0, -0.05]
+        P.glow = 0.8 + 0.2*k; P.rim = 1.0 + 0.4*exp(-3*t) + 0.45*k
+        P.blink = t > 2 ? lifeBlink(t + 2.2) : 0
     case .done:
-        P.eye = [0, 1, 0, 0, 0]; P.eyeScale = 0.85; P.gaze = [0, 0.02]; P.glow = 0.6 + 0.6*exp(-1.5*t); P.rim = 0.9
+        P.eye = [0, 1, 0, 0, 0]; P.eyeScale = 0.85 + 0.17*swell(t - 0.1, 0.5); P.gaze = [0, 0.02]
+        P.glow = 0.6 + 0.6*exp(-1.5*t); P.rim = 0.9
     case .warn:
+        // wary: half-lidded eyes that dart from side to side, and a swell of light with each shiver
         P.eyeScale = 0.92; P.lid = [0.32, 0.42]
-        let g = sin(t*1.9)
-        P.gaze = [0.07*g*abs(g), -0.02]; P.blink = blinkAt(t + 0.5, 3.1)
-        P.glow = 0.55 + 0.35*(0.5 + 0.5*sin(t*3.2)); P.rim = 0.7
+        let c = fmodPos(t, 2.8), sh = shiver(t)
+        P.gaze = [0.07*(2*sstep(0.7, 0.78, c) - 2*sstep(2.1, 2.18, c) - 1), -0.02]; P.blink = blinkAt(t + 0.5, 3.1)
+        P.glow = 0.55 + 0.35*sh; P.rim = 0.7 + 0.2*sh
     case .error:
+        // a lamp failing: it stutters as it goes out, then holds low and catches now and then
         P.eye = [0, 0, 1, 0, 0]; P.eyeScale = 0.85
-        P.glow = t < 1.2 ? (hash(floor(t*16)) > 0.4 ? 1 : 0.15) : 0.7; P.rim = 1
+        P.glow = t < 0.9 ? (hash(floor(t*11)) > 0.45 ? 1 : 0.3) : 0.7*(1 - 0.5*lively(A)*swell(fmodPos(t, 5.3) - 4.8, 0.3))
+        P.rim = 1
     }
 }
+
+/// "Needs you" knocks twice every few seconds: 0…1, two swells close together.
+private func knock(_ t: Float) -> Float {
+    guard t > 1.5 else { return 0 }
+    let c = fmodPos(t - 1.5, 2.9)
+    return swell(c, 0.3) + 0.75*swell(c - 0.3, 0.3)
+}
+/// Calm motion (and Reduce Motion, which uses it) comes to a complete rest once a state has
+/// arrived: the small ongoing sways of "done" and "error" are for the livelier styles only.
+private func lively(_ A: Float) -> Float { sstep(0.55, 0.9, A) }
+/// "Heads-up" shivers for a moment every few seconds, 0…1, and holds still in between.
+private func shiver(_ t: Float) -> Float { swell(fmodPos(t, 2.8) - 0.12, 0.6) }
 
 // MARK: - Bodies
 
@@ -158,33 +195,57 @@ private func body(_ kind: CharacterKind, _ s: CharacterState, _ t: Float, _ A: F
         // p: lift left paw, lift right paw, left paw dx, right paw dx
         switch s {
         case .idle:
-            // dozing just under the notch, breathing; every ~9 s it slips out,
-            // checks around, and tucks back in
-            let c = fmodPos(t, 9), k: Float = (c > 5.4 && c < 7.9) ? sin(.pi*(c - 5.4)/2.5) : 0
-            P.pos.y = -0.38 + 0.03*sin(t*1.3) - 0.42*k
-            P.squash = 1 + 0.025*sin(t*1.3 + 0.8)
+            // Dozing just under the notch, breathing. Every so often it slips out, looks one way
+            // and the other, and tucks back in. The longer nothing happens the sleepier it gets:
+            // slower breaths, a shorter look with heavy lids.
+            let sl = sstep(40, 110, t), rate = 1.3 - 0.35*sl
+            let per = 9 + 3*sl, i = floor(t/per), c = t - i*per - (4.6 + 1.2*hash(i + 11))
+            let out = sstep(0, 0.45, c)*(1 - sstep(2.0, 2.7, c))
+            P.pos.y = -0.38 + (0.03 + 0.012*sl)*breath(t, rate) - (0.42 - 0.16*sl)*out
+            P.squash = 1 + (0.025 + 0.012*sl)*breath(t, rate, 0.8)
             P.roll = 0.04*sin(t*0.6)
-            if k > 0.05 {
-                let o = sstep(0.25, 0.6, k)
-                P.eye = [o, 0, 0, 1 - o, 0]; P.gaze = [0.1*sin((c - 5.4)*2.6)*o, -0.02]; P.glow = 0.12 + 0.2*k
+            if out > 0.02 {
+                let o = sstep(0.3, 0.75, out)
+                let look = keys(c, [(0.45, 0), (0.55, -1), (1.05, -1), (1.17, 1), (1.7, 1), (1.82, 0)])
+                P.eye = [o, 0, 0, 1 - o, 0]; P.gaze = [0.1*look*o*(1 - 0.6*sl), -0.02]
+                P.lid = [0.3*sl*o, 0]; P.glow = 0.12 + 0.2*out
             }
         case .work:
             let g = glance(t)
-            P.pos.y = -0.9 + 0.025*sin(t*1.9); P.squash = 1 + 0.02*sin(t*1.9 + 1)
+            P.pos.y = -0.9 + 0.025*breath(t, 1.9); P.squash = 1 + 0.02*breath(t, 1.9, 1)
             P.yaw = -P.gaze.x*1.6; P.pitch = 0.12*g.k*(g.dir.y < 0 ? 1 : 0)
             P.roll = 0.14*A*fidget(t)
             P.p[0] = 0.07*taps(t, 3.1)*A; P.p[1] = 0.07*taps(t + 0.17, 3.1)*A
         case .think:
-            P.pos.y = -0.86 + 0.02*sin(t*1.5); P.squash = 1 + 0.02*sin(t*1.5 + 1)
+            P.pos.y = -0.86 + 0.02*breath(t, 1.5); P.squash = 1 + 0.02*breath(t, 1.5, 1)
             P.roll = 0.14*A + 0.04*sin(t*0.8) + 0.1*A*fidget(t + 4); P.pitch = -0.1
         case .need:
-            P.pos.y = -1.22 + 0.04*sin(t*3); P.pitch = 0.12; P.roll = 0.22*A*sin(t*4.2)*(0.6 + 0.4*exp(-t))
+            // Hangs at arm's length, leaning toward you. It swings in, the swing dies away, and
+            // then every few seconds it knocks twice: a small double dip out of the notch.
+            let k = knock(t)
+            P.pos.y = -1.2 + 0.02*breath(t, 1.7) - 0.085*A*k
+            P.squash = 1 + 0.03*A*k
+            P.pitch = 0.12 + 0.09*k
+            P.roll = 0.17*A*sin(t*4.4)*exp(-1.1*t) + 0.02*sin(t*1.1)
         case .done:
-            P.pos.y = -0.92 - 0.35*A*pop(t, 9, 3.5); P.squash = 1 + 0.08*A*pop(t, 9, 3.5)
+            // A small crouch up, a hop down with a shimmy, then a slow, pleased sway.
+            let u = t - 0.1, rest = sstep(1.1, 2.3, t)*lively(A)
+            P.pos.y = -0.92 + 0.07*swell(t, 0.22) - (u > 0 ? 0.3*A*exp(-3.4*u)*sin(8.6*u) : 0) + 0.02*breath(t, 1.5)*rest
+            P.squash = 1 - 0.06*swell(t, 0.22) + 0.02*breath(t, 1.5, 1)*rest
+            P.roll = (u > 0 ? 0.11*A*exp(-2.4*u)*sin(10.5*u) : 0) + 0.035*sin(t*0.9)*rest
         case .warn:
-            P.pos.y = -0.36; P.roll = 0.025*A*sin(t*30); P.p[2] = -0.1; P.p[3] = -0.1
+            // Tucked up and peeking out warily. A shiver runs through it every few seconds;
+            // in between it holds still.
+            let sh = shiver(t)
+            P.pos.y = -0.36 + 0.035*sh + 0.012*breath(t, 1.6)
+            P.roll = 0.03*A*sin(t*31)*sh; P.p[2] = -0.1; P.p[3] = -0.1
         case .error:
-            P.pos.y = -1.35 - 0.2*A*pop(t, 7, 2.5); P.pivotX = 0.56; P.roll = -0.32 - 0.12*A*pop(t, 6, 1.8); P.p[0] = 1
+            // Lets go with one paw and swings down on the other like a dead weight. The swing
+            // dies away; the paw that still holds slides in so the body stays inside the pill.
+            let sw = exp(-1.25*t)*cos(5.0*t)
+            P.pos = [-0.1, -1.16, 0]; P.pivotX = 0.3; P.p[3] = -0.26
+            P.roll = -0.3*(1 - sw) + 0.018*sin(t*0.8)*sstep(2, 4, t)*lively(A)
+            P.p[0] = 1
         }
     case .tail:
         // p: length, base angle, curl, tip curl, wave, wave speed, thickness, fluff
@@ -242,7 +303,7 @@ private func springCurve(_ t: Float, _ M: CharacterMotion.Params) -> Float {
 private func target(_ kind: CharacterKind, _ s: CharacterState, _ t: Float, _ M: CharacterMotion.Params) -> CharacterPose {
     var P = CharacterPose()
     let ts = t*M.speed
-    face(s, ts, &P)
+    face(s, ts, M.amp, &P)
     body(kind, s, ts, M.amp, &P)
     return P
 }
@@ -362,34 +423,126 @@ private final class BubbleSim {
     }
 }
 
+// MARK: - Transitions
+//
+// Changing state never cross-fades two poses. The new state's choreography takes over at
+// once, and the difference from where the character was (and, for the body, how fast it was
+// moving) is carried as an offset that dies away. So any state can follow any other, at any
+// moment, without a jump or a stall, and each part settles at its own pace: the eyes and the
+// colour first, the body after them on its spring.
+
+private let bodyChannels = 19, faceChannels = 13
+
+private extension CharacterPose {
+    /// Everything that carries over a state change, in a fixed order: body, then face, then light.
+    var channels: [Float] {
+        [pos.x, pos.y, pos.z, roll, pitch, yaw, squash] + p
+            + [pivotX, gaze.x, gaze.y, eyeScale, lid.x, lid.y, think, blink] + eye
+            + [glow, rim, dark, accent.x, accent.y, accent.z]
+    }
+
+    mutating func add(_ o: [Float]) {
+        pos += SIMD3(o[0], o[1], o[2]); roll += o[3]; pitch += o[4]; yaw += o[5]; squash += o[6]
+        for i in 0..<12 { p[i] += o[7 + i] }
+        pivotX += o[19]; gaze += SIMD2(o[20], o[21]); eyeScale = max(0.3, eyeScale + o[22])
+        lid += SIMD2(o[23], o[24]); think += o[25]; blink = clampf(blink + o[26], 0, 1)
+        for i in 0..<5 { eye[i] = max(0, eye[i] + o[27 + i]) }
+        glow = max(0, glow + o[32]); rim += o[33]; dark += o[34]
+        accent = simd_clamp(accent + SIMD3(o[35], o[36], o[37]), SIMD3(repeating: 0), SIMD3(repeating: 1.2))
+    }
+}
+
+/// What is left of the previous pose, `t` seconds after a state change.
+private struct Carry {
+    let offset: [Float]
+    let velocity: [Float]       // body channels only
+
+    func remaining(_ t: Float, _ M: CharacterMotion.Params) -> [Float] {
+        var o = offset
+        let w = M.omega, z = M.zeta
+        if z >= 1 {
+            let e = exp(-w*t)
+            for i in 0..<bodyChannels { o[i] = (offset[i] + (velocity[i] + w*offset[i])*t)*e }
+        } else {
+            let wd = w*sqrt(1 - z*z), e = exp(-z*w*t), c = cos(wd*t), sn = sin(wd*t)
+            for i in 0..<bodyChannels { o[i] = e*(offset[i]*c + (velocity[i] + z*w*offset[i])/wd*sn) }
+        }
+        // the face and the light ease over without any bounce
+        let f = (1 + 20*t)*exp(-20*t), l = (1 + 16*t)*exp(-16*t)
+        for i in bodyChannels..<(bodyChannels + faceChannels) { o[i] *= f }
+        for i in (bodyChannels + faceChannels)..<o.count { o[i] *= l }
+        return o
+    }
+}
+
+// MARK: - Soft body (Peek)
+
+/// Peek is a blob, not a box: its weight hangs below its grip on a spring of its own. When the
+/// body moves, the belly follows late, overshoots and jiggles to rest. How far it trails is
+/// what bends and stretches the shape.
+private struct SoftBody {
+    var b = SIMD2<Float>(0, 0), v = SIMD2<Float>(0, 0)
+    var last: SIMD2<Float>?
+
+    /// Where the belly is relative to where a rigid body would have it.
+    mutating func step(anchor a: SIMD2<Float>, dt: Float, omega w: Float, zeta z: Float) -> SIMD2<Float> {
+        guard let from = last, dt > 0 else { last = a; b = a; v = .zero; return .zero }
+        var va = (a - from)/dt
+        let speed = simd_length(va)
+        if speed > 14 { va *= 14/speed }
+        let n = 4, h = dt/Float(n)
+        for i in 1...n {
+            let ai = from + (a - from)*(Float(i)/Float(n))
+            v += (-w*w*(b - ai) - 2*z*w*(v - va))*h
+            b += v*h
+        }
+        last = a
+        var e = b - a
+        let m = simd_length(e)
+        if m > 0.3 { e *= 0.3/m; b = a + e }
+        if m < 3e-4 && simd_length(v - va) < 4e-3 { b = a; v = va; e = .zero }      // at rest: exactly still
+        return e
+    }
+
+    mutating func reset() { last = nil }
+}
+
 // MARK: - Puppet
 
-/// One animated character instance: owns its timeline, blends between states,
+/// One animated character instance: owns its timeline, carries one state into the next,
 /// and runs the physics. Every view gets its own puppet.
 final class CharacterPuppet {
     let kind: CharacterKind
     private(set) var state: CharacterState
     private var since: Double
-    private var frozen: CharacterPose?
+    private var carry: Carry?
+    private var carryAt: Double = 0
     private var lastNow: Double?
     private var vy: Float = 0, lastY: Float?
     private(set) var phase: Float = 0
     private let bubble = BubbleSim()
     private var lastPose: CharacterPose?
+    /// The pose before the soft body is laid over it, and how fast its body channels are moving.
+    private var primary: [Float]?
+    private var velocity = [Float](repeating: 0, count: bodyChannels)
+    private var soft = SoftBody()
+    private var headLag: SIMD2<Float>?
     /// A trick in progress, when it started, and how big it plays (1, or less for Calm).
     var trick: (kind: PeekTrick, start: Double, strength: Float)?
-    /// When it nodded off (nil while awake), and when it last woke up.
+    /// When it nodded off (nil while awake), when it last woke up, and how deep asleep it was.
     private var dozeFrom: Double?
     private var wokeAt: Double?
+    private var wokeFrom: Float = 1
     /// When the pointer last came over the pill, for a happy squint.
     private var greetedAt: Double?
 
     var isDozing: Bool { dozeFrom != nil }
     /// True while something is moving that a resting frame rate would make
-    /// choppy: a trick, waking up, a greeting, nodding off, or a glance.
+    /// choppy: a trick, waking up, a greeting, nodding off, a glance, or the
+    /// first moments of a state that arrives with a move of its own.
     func isPerforming(now: Double) -> Bool {
         trick != nil || (wokeAt.map { now - $0 < 1.2 } ?? false) || (greetedAt.map { now - $0 < 0.9 } ?? false)
-            || (dozeFrom.map { now - $0 < 1.2 } ?? false) || isGlancing(now: now)
+            || (dozeFrom.map { now - $0 < 1.2 } ?? false) || isGlancing(now: now) || isArriving(now: now)
     }
 
     /// The quick eye moves of `glance` (see Ambient life): about 0.7 s in every 7.3.
@@ -399,9 +552,14 @@ final class CharacterPuppet {
         return (c > 4.4 && c < 4.9) || (c > 6.0 && c < 6.6)
     }
 
+    /// Done, heads-up and error each arrive with a move (a hop, a flinch, a fall).
+    private func isArriving(now: Double) -> Bool {
+        carry != nil && now - since < 1.0 && (state == .done || state == .warn || state == .error)
+    }
+
     func setDozing(_ on: Bool, now: Double) {
         if on, dozeFrom == nil { dozeFrom = now; trick = nil }
-        if !on, dozeFrom != nil { dozeFrom = nil; wokeAt = now }
+        if !on, let from = dozeFrom { wokeFrom = sstep(0, 1.1, Float(now - from)); dozeFrom = nil; wokeAt = now }
     }
 
     func greet(now: Double) { greetedAt = now }
@@ -412,13 +570,43 @@ final class CharacterPuppet {
 
     func setState(_ s: CharacterState, now: Double, motion: CharacterMotion.Params) {
         guard s != state else { return }
-        frozen = lastPose ?? pose(now: now, motion: motion)
-        state = s; since = now
-        trick = nil
-        if dozeFrom != nil { dozeFrom = nil; wokeAt = now }
+        carryOver(now: now, motion: motion) {
+            state = s; since = now
+            // an answer to the user plays on over the new state; anything else gives way
+            if let playing = trick, !playing.kind.isAcknowledgement { trick = nil }
+            if let asleep = dozeFrom { wokeFrom = sstep(0, 1.1, Float(now - asleep)); dozeFrom = nil; wokeAt = now }
+        }
     }
 
-    func pose(now: Double, motion M: CharacterMotion.Params) -> CharacterPose {
+    /// Start a trick now. Over nothing it simply fades in; over another trick it takes over
+    /// without a jump, the way one state follows another.
+    func play(_ kind: PeekTrick, now: Double, strength: Float = 1, motion: CharacterMotion.Params) {
+        guard trick != nil else { trick = (kind, now, strength); return }
+        carryOver(now: now, motion: motion) { trick = (kind, now, strength) }
+    }
+
+    /// Makes `change`, and carries the difference between the pose that was showing and the
+    /// one now asked for (and how fast the body was moving) as an offset that dies away.
+    private func carryOver(now: Double, motion: CharacterMotion.Params, _ change: () -> Void) {
+        if primary == nil { _ = pose(now: now, motion: motion) }
+        var from = primary ?? aim(now: now, motion: motion).channels
+        // `primary` is the last frame drawn; the body has kept moving since, so it doesn't stall for a frame
+        let since = Float(min(0.05, max(0, now - (lastNow ?? now))))
+        for i in 0..<bodyChannels { from[i] += velocity[i]*since }
+        change()
+        // What is wanted right now, and how fast that is moving.
+        let to = aim(now: now, motion: motion).channels, next = aim(now: now + 1.0/120, motion: motion).channels
+        var offset = [Float](repeating: 0, count: to.count), speed = [Float](repeating: 0, count: bodyChannels)
+        for i in to.indices { offset[i] = from[i] - to[i] }
+        for i in 0..<bodyChannels { speed[i] = clampf(velocity[i] - (next[i] - to[i])*120, -9, 9) }
+        // a paw in mid-air isn't flung on: letting go and catching hold stay quick, not whip-fast
+        if kind == .peek { for i in 7...8 { speed[i] = clampf(speed[i], -3, 3) } }
+        carry = Carry(offset: offset, velocity: speed); carryAt = now
+    }
+
+    /// The pose the current state is asking for: its choreography, with a trick,
+    /// a doze or a greeting laid over it.
+    private func aim(now: Double, motion M: CharacterMotion.Params) -> CharacterPose {
         let t = Float(now - since)
         var tgt = target(kind, state, t, M)
         if let trick {
@@ -428,33 +616,75 @@ final class CharacterPuppet {
         if let dozeFrom {
             tgt = dozePose(base: tgt, sleep: sstep(0, 1.1, Float(now - dozeFrom)), t: Float(now), wake: -1)
         } else if let wokeAt, now - wokeAt < 1.2 {
-            tgt = dozePose(base: tgt, sleep: 0, t: Float(now), wake: Float(now - wokeAt))
+            // the sleep lifts over a quarter of a second, under the jolt
+            let w = Float(now - wokeAt)
+            tgt = dozePose(base: tgt, sleep: wokeFrom*(1 - sstep(0, 0.28, w)), t: Float(now), wake: w)
         }
         if let greetedAt, now - greetedAt < 0.9 {
             let k = bump(Float(now - greetedAt), 0.9)
             tgt.eye = zip(tgt.eye, [Float(0), 1, 0, 0, 0]).map { $0 + ($1 - $0)*k }
             tgt.glow += 0.35*k; tgt.blink *= 1 - k
         }
-        var P = tgt
-        if let frozen {
-            if t < 2.5 { P = CharacterPose.blend(frozen, tgt, springCurve(t, M)) }
-            if t < 1.6 && kind != .bubble { P.squash *= 1 + M.wobble*exp(-5*t)*sin(17*t) }
+        return tgt
+    }
+
+    func pose(now: Double, motion M: CharacterMotion.Params) -> CharacterPose {
+        let t = Float(now - since)
+        var P = aim(now: now, motion: M)
+        let wanted = P.p
+        if let carry {
+            let tc = Float(now - carryAt)
+            if tc < 3 { P.add(carry.remaining(tc, M)) } else { self.carry = nil }
+            if t < 1.6 && (kind == .tail || kind == .roost) { P.squash *= 1 + M.wobble*exp(-5*t)*sin(17*t) }
         }
-        let dt = lastNow.map { Float(min(0.05, max(0, now - $0))) } ?? 0
+        let elapsed = lastNow.map { now - $0 } ?? 0
+        let dt = Float(min(0.05, max(0, elapsed)))
+        // how fast the body is moving, for the next state change to pick up
+        let channels = P.channels
+        if dt > 0, let primary {
+            for i in 0..<bodyChannels { velocity[i] += ((channels[i] - primary[i])/dt - velocity[i])*0.6 }
+        }
+        primary = channels
+
         if kind == .bubble {
-            P.p = tgt.p                                                  // the physics does the morphing, not the blend
+            P.p = wanted                                                 // the physics does the morphing, not the carry
             bubble.step(&P, now: now, t: t*M.speed, state: state, since: since, motion: M, dt: dt)
         }
-        // gooey: stretch while dropping, squash on the way up, sag the further it hangs
-        if dt > 0, let lastY { vy += ((P.pos.y - lastY)/dt - vy)*0.25 }
-        lastY = P.pos.y
-        if kind == .peek || kind == .roost {
+        if kind == .peek {
+            soften(&P, dt: dt, fresh: elapsed <= 0 || elapsed > 0.25, motion: M)
+        } else if kind == .roost {
+            // stretch while dropping, squash on the way up, sag the further it hangs
+            if dt > 0, let lastY { vy += ((P.pos.y - lastY)/dt - vy)*0.25 }
+            lastY = P.pos.y
             P.squash *= 1 + clampf(-vy*M.goo, -0.12, 0.22) + M.sag*max(0, -P.pos.y - 0.6)*0.05
         }
         if kind == .tail { phase += P.p[5]*dt*2.2 }                 // integrate wave speed so speed changes never jump
         lastNow = now
         lastPose = P
         return P
+    }
+
+    /// Peek's secondary motion, laid over the pose: the head turns a beat after the eyes,
+    /// and the belly trails the body, which bends it, stretches it and sinks its weight.
+    private func soften(_ P: inout CharacterPose, dt: Float, fresh: Bool, motion M: CharacterMotion.Params) {
+        let turn = SIMD2(P.yaw, P.pitch)
+        let lag = fresh ? turn : (headLag ?? turn) + (turn - (headLag ?? turn))*(1 - exp(-dt*11))
+        headLag = lag
+        P.yaw = lag.x; P.pitch = lag.y
+
+        var e = SIMD2<Float>(0, 0)
+        if M.soft > 0 {
+            if fresh { soft.reset() }
+            let a = fwd(SIMD3(0, -0.5, 0), P, P.pos, SIMD3(P.pivotX, 0, 0), kind.spec.squashPivotY)
+            e = soft.step(anchor: SIMD2(a.x, a.y), dt: dt, omega: M.jiggle, zeta: M.jiggleDamping)*M.soft
+        }
+        let (lx, ly) = R2(-(P.roll + P.spinR), e.x, e.y)             // into the body's own frame
+        let hang = M.sag*max(0, -P.pos.y - 0.6)
+        let stretch = clampf(1 - ly/1.3, 0.88, 1.18)
+        P.bend = clampf(lx*cos(P.yaw + P.spin), -0.3, 0.3)
+        P.squash *= stretch*(1 + hang*0.05)
+        P.pear = 0.03 + 0.015*min(hang, 1) + clampf((stretch - 1)*0.5, -0.03, 0.06)
+        P.dangle = e*1.5
     }
 
     /// For the bubble: whether the face currently sits on the soap drop.
@@ -486,9 +716,12 @@ struct CharacterViewport {
 
 private func R2(_ a: Float, _ x: Float, _ y: Float) -> (Float, Float) { let c = cos(a), s = sin(a); return (c*x + s*y, -s*x + c*y) }
 
-/// Object space → world space (the inverse of `toObj` in the shader).
+/// Object space → world space (the inverse of `toObj` and `peekWarp` in the shader).
 private func fwd(_ o: SIMD3<Float>, _ P: CharacterPose, _ pos: SIMD3<Float>, _ pivot: SIMD3<Float>, _ sqY: Float) -> SIMD3<Float> {
     var x = o.x, y = o.y, z = o.z
+    // Peek's soft body (see `peekWarp` in the shader): the weight sunk low, the belly trailing
+    let wide = 1 + P.pear*(y - 0.3), low = 0.8 - y
+    x = x/wide + P.bend*low*low*0.59; z /= wide
     (y, z) = R2(-P.pitch, y, z)
     (x, z) = R2(-(P.yaw + P.spin), x, z)
     let s = P.squash; y = (y - sqY)*s + sqY; x /= sqrt(s); z /= sqrt(s)
@@ -496,6 +729,28 @@ private func fwd(_ o: SIMD3<Float>, _ P: CharacterPose, _ pos: SIMD3<Float>, _ p
     x -= pivot.x; y -= pivot.y
     (x, y) = R2(P.roll + P.spinR, x, y)
     return SIMD3(x + pivot.x, y + pivot.y, z)
+}
+
+extension CharacterPuppet {
+    /// Peek's outline in a pose, in character units from the notch edge (y up): the body's
+    /// rim and both paws. For checking that a pose stays inside the view that shows it.
+    func peekOutline(_ P: CharacterPose) -> [SIMD2<Float>] {
+        let K = kind.spec, pos = P.pos, pivot = SIMD3<Float>(P.pivotX, 0, 0)
+        var pts: [SIMD2<Float>] = []
+        for i in 0..<48 {
+            let a = Float(i)/48*2*Float.pi, c = cos(a), s = sin(a)
+            let q = fwd(SIMD3((c < 0 ? -0.32 : 0.32) + 0.6*c, (s < 0 ? -0.2 : 0.2) + 0.6*s, 0), P, pos, pivot, K.squashPivotY)
+            pts.append(SIMD2(q.x, q.y))
+        }
+        for (i, sx) in [Float(-1), 1].enumerated() {
+            let sh = fwd(SIMD3(sx*0.62, 0.3, 0.2), P, pos, pivot, K.squashPivotY)
+            let grip = SIMD3(sx*(0.56 + P.p[2 + i]), -0.03, 0.3)
+            let hangPt = SIMD3(sh.x + sx*0.36 + P.dangle.x, sh.y - 0.5 + 0.5*P.dangle.y, sh.z + 0.12)
+            let end = grip + (hangPt - grip)*clampf(P.p[i], 0, 1)
+            pts.append(SIMD2(end.x + sx*0.2, end.y - 0.13))
+        }
+        return pts
+    }
 }
 
 /// A curve hanging from the notch, built from curvature: 16 points with their heading.
@@ -530,14 +785,30 @@ extension CharacterPuppet {
             let roost = kind == .roost
             var limbs: [(end: SIMD3<Float>, sh: SIMD3<Float>)] = []
             for (i, sx) in [Float(-1), 1].enumerated() {
-                let sh = fwd(roost ? SIMD3(sx*0.2, 0.8, 0) : SIMD3(sx*0.62, 0.32, 0.28), P, pos, pivot, K.squashPivotY)
-                let grip = roost ? SIMD3(sx*0.22, topY - 0.04, 0.02) : SIMD3(sx*(0.56 + P.p[2 + i]), topY - 0.06, 0.3)
+                let sh = fwd(roost ? SIMD3(sx*0.2, 0.8, 0) : SIMD3(sx*0.62, 0.3, 0.2), P, pos, pivot, K.squashPivotY)
+                let grip = roost ? SIMD3(sx*0.22, topY - 0.04, 0.02) : SIMD3(sx*(0.56 + P.p[2 + i]), topY - 0.03, 0.3)
                 let lift = roost ? P.p[4 + i] : P.p[i]
-                let hangPt = roost ? SIMD3(grip.x + sx*0.45, grip.y - 0.35, 0.15) : SIMD3(sh.x + sx*0.18, sh.y - 0.55, sh.z + 0.1)
+                // a paw that has let go hangs from the shoulder, and swings with the belly
+                let hangPt = roost ? SIMD3(grip.x + sx*0.45, grip.y - 0.35, 0.15)
+                    : SIMD3(sh.x + sx*0.36 + P.dangle.x, sh.y - 0.5 + 0.5*P.dangle.y, sh.z + 0.12)
                 limbs.append((grip + (hangPt - grip)*clampf(lift, 0, 1), sh))
             }
             V = [limbs[0].end, limbs[1].end, limbs[0].sh, limbs[1].sh]
-            if roost { params = [P.p[0], P.p[1], P.p[2], P.p[3], 0, 0, 0, 0] }
+            if roost {
+                params = [P.p[0], P.p[1], P.p[2], P.p[3], 0, 0, 0, 0]
+            } else {
+                // Arms are strands of the same goo: thinner the further they stretch (the volume
+                // stays), bowing out when they go slack and trailing the body when it swings.
+                // Each paw spreads into a pad where it holds the notch, and rounds off when it lets go.
+                var arm: [Float] = [], bow: [Float] = [], pad: [Float] = []
+                for (i, sx) in [Float(-1), 1].enumerated() {
+                    let L = simd_length(limbs[i].end - limbs[i].sh), held = 1 - clampf(P.p[i], 0, 1)
+                    arm.append(clampf(0.09*sqrt(0.55/max(L, 0.3)), 0.056, 0.102))
+                    bow.append(sx*max(0, 0.45 - L)*0.4*held + 0.6*P.bend)
+                    pad.append(held)
+                }
+                params = [P.bend, P.pear, arm[0], arm[1], bow[0], bow[1], pad[0], pad[1]]
+            }
             let bot = pos.y - (roost ? 1.75 : 1.45)
             bc = SIMD3(P.pivotX*0.5, (topY + 0.1 + bot)/2, 0)
             br = max((topY + 0.1 - bot)/2 + 0.35, roost ? 1.95 : 1.5)
@@ -570,7 +841,10 @@ extension CharacterPuppet {
         var u = CharacterUniforms()
         u.resCenter = SIMD4(vp.size.x, vp.size.y, vp.center.x, vp.center.y)
         u.a = SIMD4(vp.scale, topY, Float(time.truncatingRemainder(dividingBy: 10_000)), P.squash)
-        u.b = SIMD4(kind == .bubble ? 0 : K.squashPivotY, sep, P.blink, P.think)
+        // Halfway between two eye shapes the eye is shut: every change of expression passes
+        // through a blink instead of an in-between shape.
+        let weight = P.eye.reduce(0, +), mixed = weight > 1e-4 ? 1 - (P.eye.max() ?? 0)/weight : 0
+        u.b = SIMD4(kind == .bubble ? 0 : K.squashPivotY, sep, max(P.blink, sstep(0, 0.42, mixed)), P.think)
         u.c = SIMD4(P.glow, P.rim, P.dark, K.aura)
         u.d = SIMD4(P.eye[4], 0, 0, 0)
         u.pos = SIMD4(pos, 0); u.pivot = SIMD4(pivot, 0)
@@ -594,6 +868,18 @@ extension CharacterPuppet {
 
 enum PeekTrick: String, CaseIterable {
     case peekaboo, oneHand, pullUp, monkeyBars, twirl, slip, wave, stretch, doze, watch
+    /// Answers to the user: a nod for "yes", a shake of the head for "no".
+    case nod, shake
+
+    /// What Peek does on its own between events. The answers are never picked at random.
+    static let idlePool: [PeekTrick] = [.peekaboo, .oneHand, .pullUp, .monkeyBars, .twirl, .slip, .wave, .stretch]
+
+    /// A reply to something the user just did: it starts at once, over whatever is playing,
+    /// and a state change underneath doesn't cut it short.
+    var isAcknowledgement: Bool { self == .nod || self == .shake }
+
+    /// How long it takes to blend in over the pose underneath, and back out at the end.
+    var fade: (in: Float, out: Float) { isAcknowledgement ? (0.06, 0.3) : (0.3, 0.4) }
 
     var duration: Float {
         switch self {
@@ -607,6 +893,8 @@ enum PeekTrick: String, CaseIterable {
         case .stretch: return 2.6
         case .doze: return 6.2
         case .watch: return 4.4
+        case .nod: return 0.9
+        case .shake: return 1.0
         }
     }
 
@@ -622,6 +910,8 @@ enum PeekTrick: String, CaseIterable {
         case .stretch: return "Stretch"
         case .doze: return "Dozing"
         case .watch: return "Watches your cursor"
+        case .nod: return "Nod"
+        case .shake: return "Head shake"
         }
     }
 }
@@ -674,8 +964,8 @@ func trickPose(_ trick: PeekTrick, _ u: Float, base: CharacterPose) -> Character
         P.roll = 0.03*sin(u*24)*up
     case .monkeyBars:
         // paw over paw along the notch edge, a look around, and back
-        let R = keys(u, [(0.2, 0), (0.45, 0.28), (0.8, 0.28), (1.05, 0.55), (2.6, 0.55), (2.85, 0.28), (3.2, 0.28), (3.45, 0)])
-        let L = keys(u, [(0.5, 0), (0.75, 0.28), (1.1, 0.28), (1.35, 0.55), (2.3, 0.55), (2.55, 0.28), (2.9, 0.28), (3.15, 0)])
+        let R = keys(u, [(0.2, 0), (0.45, 0.25), (0.8, 0.25), (1.05, 0.5), (2.6, 0.5), (2.85, 0.25), (3.2, 0.25), (3.45, 0)])
+        let L = keys(u, [(0.5, 0), (0.75, 0.25), (1.1, 0.25), (1.35, 0.5), (2.3, 0.5), (2.55, 0.25), (2.9, 0.25), (3.15, 0)])
         let liftR = bump(u - 0.2, 0.25) + bump(u - 0.8, 0.25) + bump(u - 2.6, 0.25) + bump(u - 3.2, 0.25)
         let liftL = bump(u - 0.5, 0.25) + bump(u - 1.1, 0.25) + bump(u - 2.3, 0.25) + bump(u - 2.9, 0.25)
         P.p[1] = 0.4*liftR; P.p[0] = 0.4*liftL
@@ -694,10 +984,11 @@ func trickPose(_ trick: PeekTrick, _ u: Float, base: CharacterPose) -> Character
         P.pos.y = base.pos.y - 0.08*popAt(u, 2.45, 10, 4)
         P.eye = eyes(happy: keys(u, [(2.45, 0), (2.6, 1)])); P.gaze = [0, -0.04]
     case .slip:
+        // the paw that still holds slides in as it takes the weight, so the swing stays inside the pill
         let w = keys(u, [(0.35, 0), (0.45, 1), (1.5, 1), (1.8, 0)])
-        P.p[0] = w; P.pivotX = 0.56*w
-        P.roll = -0.28*w - 0.16*popAt(u, 0.45, 8, 3)*(u < 1.8 ? 1 : 0)
-        P.pos.y = base.pos.y - 0.16*w
+        P.p[0] = w; P.p[3] = -0.24*w; P.pivotX = 0.32*w
+        P.roll = -0.28*w - 0.13*popAt(u, 0.45, 8, 3)*(u < 1.8 ? 1 : 0)
+        P.pos.x = base.pos.x - 0.16*w; P.pos.y = base.pos.y - 0.16*w
         let x = bump(u - 0.45, 0.35) > 0.25 ? Float(1) : 0
         let relief = keys(u, [(1.9, 0), (2.0, 1), (2.15, 1), (2.3, 0)])
         P.eye = eyes(happy: keys(u, [(2.3, 0), (2.45, 1)]), x: x, closed: relief)
@@ -725,6 +1016,28 @@ func trickPose(_ trick: PeekTrick, _ u: Float, base: CharacterPose) -> Character
         let hover = keys(u, [(2.6, 0), (2.75, 1), (3.4, 1), (3.55, 0)])
         P.eye = eyes(happy: hover); P.glow = base.glow + 0.35*hover
         P.squash = 1 + 0.05*bump(u - 2.6, 0.4)
+    case .nod:
+        // "Yes": one warm dip, chin toward you, with a happy squint on the way down, and it
+        // springs back. Laid over the pose underneath, so whatever the state is doing carries on.
+        let d = exp(-4.2*u)*sin(8.2*u)
+        let h = keys(u, [(0.03, 0), (0.15, 1), (0.48, 1), (0.64, 0)])
+        P.pos.y = base.pos.y - 0.36*d
+        P.pitch = base.pitch + 0.62*d
+        P.squash = base.squash*(1 + 0.04*d)
+        P.eye = zip(base.eye, [Float(0), 1, 0, 0, 0]).map { $0 + ($1 - $0)*h }
+        P.think = base.think*(1 - h); P.blink = base.blink*(1 - h)
+        P.gaze = base.gaze*(1 - h) + SIMD2(0, -0.03)*h
+        P.glow = base.glow + 0.25*h
+    case .shake:
+        // "No": two quick, small turns of the head, each smaller than the last, the eyes a
+        // touch ahead of it, and a blink as it settles. Good-natured, never a refusal.
+        let env = sstep(0, 0.06, u)*exp(-1.7*u)*(1 - sstep(0.68, 0.96, u))
+        let ph = u*2*Float.pi/0.38, s = sin(ph)*env
+        P.yaw = base.yaw + 0.9*s
+        P.pos.x = base.pos.x + 0.09*s
+        P.roll = base.roll - 0.05*s
+        P.gaze = base.gaze + SIMD2(-0.07*sin(ph + 0.7)*env, 0)
+        P.blink = max(base.blink*(1 - sstep(0, 0.1, u)*(1 - sstep(0.6, 0.7, u))), blinkCurve(u - 0.76))
     }
     return P
 }
@@ -735,7 +1048,7 @@ func dozePose(base: CharacterPose, sleep: Float, t: Float, wake: Float) -> Chara
     var P = base
     let jolt = wake >= 0 ? bump(wake, 0.45) : 0, wide = wake >= 0 ? bump(wake, 0.9) : 0
     P.pos.y = base.pos.y - 0.12*sleep + 0.035*sin(t*1.7)*sleep + 0.2*jolt
-    P.squash = base.squash*(1 + 0.03*sin(t*1.7 + 0.8)*sleep + (wake >= 0 ? 0.12*pop(wake, 12, 4) : 0))
+    P.squash = base.squash*(1 + 0.03*sin(t*1.7 + 0.8)*sleep + (wake >= 0 ? 0.12*exp(-4*wake)*sin(12*wake) : 0))
     P.roll = base.roll*(1 - sleep) + 0.07*sin(t*0.75)*sleep
     P.eye = zip(base.eye, [Float(0), 0, 0, 1, 0]).map { $0 + ($1 - $0)*sleep }
     P.blink = base.blink*(1 - sleep)
@@ -753,12 +1066,12 @@ func watchCursor(_ u: Float) -> SIMD2<Float> {
 }
 
 extension CharacterPose {
-    /// `base` with `trick` laid over it, faded in over 0.3 s and out over the last 0.4 s.
+    /// `base` with `trick` laid over it, faded in and out (see `PeekTrick.fade`).
     /// `strength` below 1 plays a smaller, softer version (Calm motion).
     static func withTrick(_ trick: PeekTrick, _ u: Float, base: CharacterPose, strength: Float = 1) -> CharacterPose {
         let D = trick.duration
         guard u > 0, u < D else { return base }
-        let k = strength*sstep(0, 0.3, u)*(1 - sstep(D - 0.4, D, u))
+        let k = strength*sstep(0, trick.fade.in, u)*(1 - sstep(D - trick.fade.out, D, u))
         var P = blend(base, trickPose(trick, u, base: base), k)
         P.spin = trickPose(trick, u, base: base).spin
         return P

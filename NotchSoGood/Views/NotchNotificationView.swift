@@ -7,6 +7,25 @@ final class NotificationPhase: ObservableObject {
     /// The pill the card folds back into on its way out (set before `dismissing`);
     /// nil when no pill comes back, and the card goes into the notch.
     var intoPill: NotchNotificationView.PillFrame?
+    /// Allow was pressed once on a card that asks twice.
+    @Published var confirming = false
+    /// The note field is open in place of the buttons.
+    @Published var noting = false
+
+    private var confirmEnds: DispatchWorkItem?
+
+    /// Ask again. A few seconds without the second press and it's back to the start.
+    func confirm(_ caution: Caution) {
+        confirming = true
+        NSAccessibility.post(element: NSApp as Any, notification: .announcementRequested, userInfo: [
+            .announcement: "\(caution.explanation) Press Allow again to confirm.",
+            .priority: NSAccessibilityPriorityLevel.high.rawValue,
+        ])
+        confirmEnds?.cancel()
+        let ends = DispatchWorkItem { [weak self] in self?.confirming = false }
+        confirmEnds = ends
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5, execute: ends)
+    }
 }
 
 /// The cards waiting behind the one on screen, oldest first: the deck that
@@ -46,6 +65,8 @@ struct NotchNotificationView: View {
     var onReply: ((String) -> Void)? = nil
     /// Typing on the card: hold it open while true.
     var onTyping: ((Bool) -> Void)? = nil
+    /// Open the note field, or close it again.
+    var onNote: ((Bool) -> Void)? = nil
     /// Which question of several is showing, for the number shortcuts.
     var onQuestionShown: ((Int) -> Void)? = nil
     /// The practice tour: its button, and leaving it.
@@ -65,6 +86,11 @@ struct NotchNotificationView: View {
     /// Typed "Other" answers, per question.
     @State private var typed: [Int: String] = [:]
     @State private var reply = ""
+    @State private var note = ""
+    /// What the quiet button under the pointer would do.
+    @State private var quietHint: String?
+    /// When the question last moved on, so a double click never answers two.
+    @State private var advancedAt = Date.distantPast
     /// The pill this card opens out of (or folds back into): the island starts
     /// and ends as its exact shape, and the character rides between the two spots.
     @State private var pill: PillFrame?
@@ -74,6 +100,8 @@ struct NotchNotificationView: View {
 
     private let session: NotificationManager.SessionInfo?
     private let branch: String?
+    /// How often this same thing was allowed before, in this project.
+    private let timesAllowed: Int
 
     /// The session pill as the card meets it: its size, its corners, and where
     /// its character sits from its own left edge. Pill and card share a centre.
@@ -94,6 +122,7 @@ struct NotchNotificationView: View {
         onRespond: ((CardResponse) -> Void)? = nil,
         onReply: ((String) -> Void)? = nil,
         onTyping: ((Bool) -> Void)? = nil,
+        onNote: ((Bool) -> Void)? = nil,
         onQuestionShown: ((Int) -> Void)? = nil,
         onTourNext: (() -> Void)? = nil,
         onTourSkip: (() -> Void)? = nil,
@@ -112,6 +141,7 @@ struct NotchNotificationView: View {
         self.onRespond = onRespond
         self.onReply = onReply
         self.onTyping = onTyping
+        self.onNote = onNote
         self.onQuestionShown = onQuestionShown
         self.onTourNext = onTourNext
         self.onTourSkip = onTourSkip
@@ -119,6 +149,7 @@ struct NotchNotificationView: View {
         self.deck = deck
         self.session = session
         self.branch = GitBranch.current(in: session?.cwd)
+        self.timesAllowed = MainActor.assumeIsolated { ApprovalHabits.timesAllowed(notification) }
         _pill = State(initialValue: fromPill)
         _shownDeck = State(initialValue: notification.isInteractivePermission ? Metrics.deckHeight(waiting: deck.entries.count) : 0)
         if appearImmediately {
@@ -194,24 +225,25 @@ struct NotchNotificationView: View {
         static func contentHeight(for notification: NotchNotification, panelWidth: CGFloat, waiting: Int = 0) -> CGFloat {
             let tour = notification.tour != nil
             if let interaction = notification.interaction {
-                // A practice question has no session line; a practice command keeps its tool chip.
-                let showsMeta = !(tour && { if case .question = interaction { return true }; return false }())
-                let top = Island.cardPadding + titleRow + (showsMeta ? rowGap + metaRow : 0)
+                // A practice card has no session to name.
+                let top = Island.cardPadding + titleRow + (tour ? 0 : rowGap + metaRow)
                 var card: CGFloat
                 switch interaction {
-                case .permission(let always):
+                case .permission:
                     let well = 2*wellPadding + CGFloat(commandLines(notification, panelWidth: panelWidth).shown)*monoLine
                     card = top + (hasDescription(notification) ? rowGap + bodyLine : 0) + 10 + well + 12 + buttonHeight
-                    if always != nil { card += 8 + captionRow }
+                    if hasQuietLine(notification) { card += quietGap + captionRow }
                 case .plan:
                     let lines = planLines(notification, panelWidth: panelWidth).shown
                     card = top + rowGap + bodyLine + (lines > 0 ? 10 + 2*wellPadding + CGFloat(lines)*bodyLine : 0) + 12 + buttonHeight
+                        + quietGap + captionRow
                 case .question(let questions):
                     // Sized for the tallest question, so stepping through never resizes the card.
                     let tallest = questions.map { q -> CGFloat in
                         let lines = CGFloat(questionLines(q.question, panelWidth: panelWidth))
                         let options = q.options.map(optionHeight).reduce(0, +) + CGFloat(q.options.count)*optionGap + (tour ? -optionGap : otherHeight)
-                        return rowGap + lines*bodyLine + 10 + options + (q.multiSelect ? 12 + buttonHeight : (tour ? 0 : 10 + captionRow))
+                        return rowGap + lines*bodyLine + 10 + options
+                            + (hasSend(questions, q) ? 12 + buttonHeight : (tour ? 0 : 10 + captionRow))
                     }.max() ?? 0
                     card = top + tallest
                 }
@@ -223,20 +255,32 @@ struct NotchNotificationView: View {
                 + (notification.tour?.primary != nil ? 12 + buttonHeight : 0)
         }
 
+        static let quietGap: CGFloat = 9
+
+        /// The small line under an approval's buttons: what else you can do, or
+        /// why it asks twice.
+        static func hasQuietLine(_ notification: NotchNotification) -> Bool { notification.takesNote }
+
+        /// Several questions, or several answers to one: nothing goes until Send.
+        static func hasSend(_ questions: [AgentQuestion], _ question: AgentQuestion) -> Bool {
+            questions.count > 1 || question.multiSelect
+        }
+
         static func wellWidth(_ panelWidth: CGFloat) -> CGFloat {
             islandWidth(panelWidth) - 2*(Island.inset + Island.cardPadding) - 2*wellPadding
         }
 
         /// Lines shown, and whether there's more (then the well scrolls).
         static func commandLines(_ notification: NotchNotification, panelWidth: CGFloat) -> (shown: Int, overflows: Bool) {
-            let text = notification.detail ?? notification.message
+            let text = CardText.opening(notification.fullText, lines: maxCommandLines + 1)
             let lines = lineCount(text, font: NSFont.monospacedSystemFont(ofSize: Island.monoSize, weight: .regular),
                                   width: wellWidth(panelWidth), max: maxCommandLines + 1)
             return (min(lines, maxCommandLines), lines > maxCommandLines)
         }
 
         static func planLines(_ notification: NotchNotification, panelWidth: CGFloat) -> (shown: Int, overflows: Bool) {
-            guard let plan = notification.detail else { return (0, false) }
+            guard notification.detail != nil else { return (0, false) }
+            let plan = CardText.opening(PlainText.plan(notification.fullText), lines: maxPlanLines + 1)
             let lines = lineCount(plan, font: NSFont.systemFont(ofSize: Island.bodySize), width: wellWidth(panelWidth), max: maxPlanLines + 1)
             return (min(lines, maxPlanLines), lines > maxPlanLines)
         }
@@ -246,10 +290,16 @@ struct NotchNotificationView: View {
                       width: islandWidth(panelWidth) - 2*(Island.inset + Island.cardPadding), max: maxQuestionLines)
         }
 
-        /// Claude's own one-line description of the call ("Remove node_modules"), when it adds something.
+        /// Claude's own one-line description of the call ("Remove node_modules"), when it adds
+        /// something: without one the message is only the request again, on one line.
         static func hasDescription(_ notification: NotchNotification) -> Bool {
-            guard let detail = notification.detail, !notification.message.isEmpty else { return false }
-            return !detail.contains(notification.message)
+            guard let detail = notification.detail else { return false }
+            func words(_ text: String) -> String {
+                text.components(separatedBy: .whitespacesAndNewlines).filter { !$0.isEmpty }.joined(separator: " ")
+            }
+            var message = words(notification.message)
+            if message.hasSuffix("…") { message = String(message.dropLast()).trimmingCharacters(in: .whitespaces) }
+            return !message.isEmpty && !words(String(detail.prefix(2000))).contains(message)
         }
 
         static func messageLines(_ notification: NotchNotification, panelWidth: CGFloat) -> Int {
@@ -287,16 +337,7 @@ struct NotchNotificationView: View {
 
     private var isPermission: Bool { notification.isInteractivePermission }
     private var isTour: Bool { notification.tour != nil }
-    private var isTourQuestion: Bool {
-        guard isTour, case .question = notification.interaction else { return false }
-        return true
-    }
     private var characterState: CharacterState { CharacterState(notification: notification) }
-    /// Judged on the full command, never a shortened one.
-    private var isDestructive: Bool {
-        guard isPermission, case .permission = notification.interaction else { return false }
-        return CommandRisk.looksDestructive(notification.detail ?? notification.message)
-    }
     private var headerHeight: CGFloat { Metrics.headerHeight(notchHeight: notchHeight, hasNotch: hasNotch) }
 
     private var title: String {
@@ -311,11 +352,11 @@ struct NotchNotificationView: View {
 
     private var projectName: String? { session?.projectName }
 
-    /// "Bash"; MCP tools show their server ("github"), not the mangled name.
-    private var toolChip: String? {
-        guard let tool = notification.toolName else { return nil }
-        return SessionStatus.mcpServer(tool) ?? tool
-    }
+    /// What a connected app's tool does ("create issue"); the title names the app.
+    private var toolChip: String? { notification.toolName.flatMap(RequestTitle.toolWords) }
+
+    /// The session's own place: its workspace or folder, without the parent.
+    private var place: String? { projectName.map { $0.components(separatedBy: " / ").last ?? $0 } }
 
     private var runway: UsageLimitsStore.LimitWindow? {
         let source = session?.agentSource ?? .claude
@@ -390,11 +431,14 @@ struct NotchNotificationView: View {
             .contentShape(islandShape)
             .onTapGesture { if !isPermission { onTap() } }
             .onHover { hovered = $0 }
-            .accessibilityElement(children: isPermission ? .contain : .combine)
+            .accessibilityElement(children: isPermission || notification.canReply ? .contain : .combine)
             .accessibilityLabel("\(title). \(notification.message)")
             .accessibilityHint(accessibilityHint)
+            .accessibilityAction(named: "Dismiss") { if !isPermission { onDismiss() } }
         }
         .onAppear(perform: animateIn)
+        .onAppear { if isPermission { ShortcutHints.shared.begin() } }
+        .onDisappear { if isPermission { ShortcutHints.shared.end() } }
         .onChange(of: deck.entries.count) { _, count in
             guard isPermission else { return }
             withAnimation(reduceMotion ? .easeOut(duration: 0.2) : Island.spring) { shownDeck = Metrics.deckHeight(waiting: count) }
@@ -470,7 +514,7 @@ struct NotchNotificationView: View {
     private func waitingCard(panelWidth: CGFloat) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             titleRow
-            if !isTourQuestion { metaRow.padding(.top, Metrics.rowGap) }
+            if !isTour { metaRow(width: Metrics.wellWidth(panelWidth) + 2*Metrics.wellPadding).padding(.top, Metrics.rowGap) }
             switch notification.interaction {
             case .plan:
                 planBody(panelWidth: panelWidth)
@@ -552,22 +596,30 @@ struct NotchNotificationView: View {
             .overlay(shape.strokeBorder(Color.white.opacity(depth == 1 ? 0.12 : 0.08), lineWidth: 1))
     }
 
-    /// What's being asked, and how long it's been waiting. No status mark:
-    /// the character right above already says it, and a second dot beside the
-    /// session's would stack two marks under it that never line up.
+    /// Who's asking and for what, as a sentence ("✻ Claude wants to run"), and
+    /// how long it's been waiting.
     private var titleRow: some View {
         HStack(spacing: 8) {
-            Text(title)
-                .font(Island.title)
-                .foregroundColor(Island.primary)
-                .lineLimit(1)
-            if isDestructive {
-                Text("Destructive")
+            if let session {
+                AgentMark(agent: session.agentSource, size: 12, color: Island.primary.opacity(0.78))
+                    .padding(.horizontal, -1)
+            }
+            ViewThatFits(in: .horizontal) {
+                Text(title).lineLimit(1).fixedSize()
+                Text(notification.shortTitle ?? title).lineLimit(1).truncationMode(.middle)
+            }
+            .font(Island.title)
+            .foregroundColor(Island.primary)
+            .help(title)
+            if let caution = notification.caution {
+                Text(caution.label)
                     .font(Island.caption.weight(.semibold))
                     .foregroundColor(Color(hex: "FF8A80"))
+                    .fixedSize()
                     .padding(.horizontal, 7)
                     .frame(height: 18)
                     .background(Capsule().fill(CharacterState.error.color.opacity(0.16)))
+                    .help(caution.explanation)
             }
             if case .question(let questions) = notification.interaction, questions.count > 1 {
                 Text("\(questionIndex + 1) of \(questions.count)")
@@ -579,34 +631,56 @@ struct NotchNotificationView: View {
             if let tour = notification.tour {
                 TourProgress(step: tour, onSkip: onTourSkip)
             } else {
-                TimelineView(.periodic(from: .now, by: 1)) { ctx in
-                    Text(Self.waitLabel(ctx.date.timeIntervalSince(notification.timestamp)))
-                        .font(Island.numeric)
-                        .foregroundColor(Island.tertiary)
+                // Only once it's worth knowing: a clock starting at zero just hurries you.
+                TimelineView(.periodic(from: notification.timestamp, by: 60)) { ctx in
+                    let waited = Int(ctx.date.timeIntervalSince(notification.timestamp))
+                    if waited >= 60 {
+                        Text(ElapsedFormatter.calm(waited))
+                            .font(Island.numeric)
+                            .foregroundColor(Island.tertiary)
+                            .fixedSize()
+                            .help("Waiting this long")
+                            .accessibilityLabel("Waiting \(ElapsedFormatter.calm(waited))")
+                    }
                 }
-                .accessibilityLabel("waiting")
             }
         }
         .frame(height: Metrics.titleRow)
     }
 
-    /// Who's asking.
-    private var metaRow: some View {
+    /// Where it's asking from: always the project, then what it's working on,
+    /// then the branch when all three fit.
+    private func metaRow(width: CGFloat) -> some View {
+        ViewThatFits(in: .horizontal) {
+            metaLine(task: true, branch: true, whole: true)
+            metaLine(task: true, branch: false, whole: true)
+            metaLine(task: true, branch: false, whole: false)
+        }
+        .frame(maxWidth: width, alignment: .leading)
+        .frame(height: Metrics.metaRow)
+    }
+
+    private func metaLine(task: Bool, branch showBranch: Bool, whole: Bool) -> some View {
         HStack(spacing: 8) {
-            if let session {
-                AgentMark(agent: session.agentSource, size: 11).padding(.horizontal, -2)
-            }
-            if let toolChip, case .permission = notification.interaction { Chip(text: toolChip) }
-            if let projectName {
-                Text(session?.taskTitle ?? projectName)
+            if let toolChip { Chip(text: toolChip) }
+            if let place {
+                Text(place)
                     .font(Island.meta)
                     .foregroundColor(Island.secondary)
                     .lineLimit(1)
+                    .truncationMode(.middle)
+                    .layoutPriority(1)
+                    .fixedSize(horizontal: whole, vertical: false)
             }
-            if let branch { BranchLabel(branch: branch).layoutPriority(-1) }
-            Spacer(minLength: 0)
+            if task, let taskTitle = session?.taskTitle {
+                Text(taskTitle)
+                    .font(Island.meta)
+                    .foregroundColor(Island.tertiary)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: whole, vertical: false)
+            }
+            if showBranch, let branch { BranchLabel(branch: branch).fixedSize() }
         }
-        .frame(height: Metrics.metaRow)
     }
 
     private func well<Content: View>(lines: Int, lineHeight: CGFloat, scrolls: Bool, danger: Bool = false,
@@ -631,7 +705,7 @@ struct NotchNotificationView: View {
         )
     }
 
-    // A tool call: Claude's description, the exact command, Deny / (Always) / Allow.
+    // A tool call: Claude's description, the exact command, then no or yes.
     @ViewBuilder
     private func permissionBody(panelWidth: CGFloat) -> some View {
         let lines = Metrics.commandLines(notification, panelWidth: panelWidth)
@@ -643,68 +717,98 @@ struct NotchNotificationView: View {
                 .frame(height: Metrics.bodyLine, alignment: .leading)
                 .padding(.top, Metrics.rowGap)
         }
-        well(lines: lines.shown, lineHeight: Metrics.monoLine, scrolls: lines.overflows, danger: isDestructive) {
-            Text(Self.commandText(notification.detail ?? notification.message, isEdit: isFileChange))
+        well(lines: lines.shown, lineHeight: Metrics.monoLine, scrolls: lines.overflows, danger: notification.caution != nil) {
+            Text(CommandText.styled(notification.fullText, tool: notification.toolName))
                 .font(Island.mono)
                 .fixedSize(horizontal: false, vertical: true)
                 .textSelection(.enabled)
         }
         .padding(.top, 10)
 
-        let always: CardInteraction.AlwaysRule? = {
-            if case .permission(let rule) = notification.interaction { return rule }
-            return nil
-        }()
-        HStack(spacing: 8) {
-            IslandButton(label: "Deny", shortcut: "⌃⌥D", style: .secondary, hint: "Blocks this tool call") { onRespond?(.deny) }
-            if let always {
-                IslandButton(label: "This session", shortcut: "⌃⌥S", style: .secondary,
-                             hint: "Allows \(always.label) until this session ends") { onRespond?(.allowSession) }
-            }
-            IslandButton(label: "Allow", shortcut: "⌃⌥A", style: .primary, hint: "Allows this tool call once") { onRespond?(.allow) }
-        }
-        .padding(.top, 12)
-        if let always {
-            // Exactly what "Always allow" saves, and where: no surprises.
-            HStack(spacing: 6) {
-                Button { onRespond?(.allowAlways) } label: {
-                    Text("Always allow").font(Island.caption.weight(.semibold)).foregroundColor(Island.secondary)
+        answerRow(placeholder: "Say what to do instead…", send: { onRespond?(.deny(note: $0)) }) {
+            IslandButton(label: "Deny", shortcut: "⌃⌥D", style: .secondary, hint: "Blocks this tool call") { onRespond?(.deny(note: nil)) }
+            if let caution = notification.caution {
+                // It asks twice, and the first ask doesn't look like the easy choice.
+                IslandButton(label: phase.confirming ? "Allow anyway?" : "Allow…", shortcut: "⌃⌥A", showsShortcut: !phase.confirming,
+                             style: phase.confirming ? .danger : .secondary, hint: caution.explanation) {
+                    if phase.confirming { onRespond?(.allow) } else { phase.confirm(caution) }
                 }
-                .buttonStyle(.plain)
-                .help("Saves \(always.label) for \(always.scope)")
-                Text("saves \(always.label) for \(always.scope)")
-                    .font(Island.caption)
-                    .foregroundColor(Island.tertiary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
+            } else {
+                IslandButton(label: "Allow", shortcut: "⌃⌥A", showsShortcut: !isTour, style: .primary, hint: "Allows this tool call once") { onRespond?(.allow) }
             }
-            .frame(height: Metrics.captionRow)
-            .padding(.top, 8)
+        }
+        if Metrics.hasQuietLine(notification) {
+            quietLine.frame(height: Metrics.captionRow).padding(.top, Metrics.quietGap)
         }
     }
 
-    private var isFileChange: Bool {
-        ["Edit", "MultiEdit", "Write", "NotebookEdit"].contains(notification.toolName ?? "")
+    /// What else you can do: let it be for this session, save the rule for good
+    /// (pointing at it says exactly what's saved), or say no with a reason.
+    private var quietLine: some View {
+        HStack(spacing: 14) {
+            if phase.noting {
+                quietText("Return denies it and sends your note.")
+                Spacer(minLength: 0)
+            } else {
+                if let caution = notification.caution {
+                    quietText(caution.note).help(caution.explanation)
+                } else {
+                    if notification.offersSession, let what = notification.facts.sessionLabel {
+                        QuietButton(label: "This session", key: "S", help: "Allows \(what) until this session ends (⌃⌥S)",
+                                    onHover: { hint("allows \(what)", $0) }) { onRespond?(.allowSession) }
+                    }
+                    if let always = notification.alwaysRule {
+                        QuietButton(label: always.button, help: always.summary, onHover: { hint(always.short, $0) }) { onRespond?(.allowAlways) }
+                    }
+                }
+                if let quietHint {
+                    quietText(quietHint)
+                } else if notification.alwaysRule != nil, timesAllowed >= ApprovalHabits.worthMentioning, notification.caution == nil {
+                    quietText("\(timesAllowed) times so far")
+                }
+                Spacer(minLength: 0)
+                if quietHint == nil {
+                    QuietButton(label: "Add a note", key: "R", help: "Deny it and say what to do instead (⌃⌥R)") { onNote?(true) }
+                        .transition(.opacity)
+                }
+            }
+        }
+        .animation(Island.press, value: quietHint)
     }
 
-    /// The command as is; a file change as its path, then removed lines in
-    /// red and added lines in green.
-    static func commandText(_ text: String, isEdit: Bool) -> AttributedString {
-        guard isEdit else {
-            var plain = AttributedString(text)
-            plain.foregroundColor = Color.white.opacity(0.9)
-            return plain
+    private func hint(_ text: String, _ shows: Bool) {
+        if shows { quietHint = text } else if quietHint == text { quietHint = nil }
+    }
+
+    private func quietText(_ text: String, bright: Bool = false) -> some View {
+        Text(text)
+            .font(Island.caption)
+            .foregroundColor(bright ? Island.secondary : Island.tertiary)
+            .lineLimit(1)
+    }
+
+    /// The buttons, or in their place the field for a note.
+    private func answerRow<Buttons: View>(placeholder: String, send: @escaping (String) -> Void,
+                                          @ViewBuilder buttons: () -> Buttons) -> some View {
+        ZStack {
+            if phase.noting {
+                HStack(spacing: 8) {
+                    IslandIconButton(icon: "chevron.left", help: "Back (Esc)", label: "Back") { onNote?(false) }
+                    OtherAnswerField(text: $note, placeholder: placeholder, height: Metrics.buttonHeight, focusesAtOnce: true,
+                                     onFocus: { onTyping?($0) }) {
+                        let text = note.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !text.isEmpty { send(text) }
+                    }
+                }
+                .transition(.opacity)
+            } else {
+                HStack(spacing: 8, content: buttons).transition(.opacity)
+            }
         }
-        var out = AttributedString()
-        for (i, line) in text.components(separatedBy: "\n").enumerated() {
-            var part = AttributedString((i > 0 ? "\n" : "") + line)
-            if i == 0 { part.foregroundColor = Island.secondary }
-            else if line.hasPrefix("- ") { part.foregroundColor = Color(hex: "FF8A80") }
-            else if line.hasPrefix("+ ") { part.foregroundColor = Color(hex: "7FE0A6") }
-            else { part.foregroundColor = Color.white.opacity(0.9) }
-            out += part
-        }
-        return out
+        .frame(height: Metrics.buttonHeight)
+        .animation(Island.press, value: phase.noting)
+        .animation(Island.press, value: phase.confirming)
+        .padding(.top, 12)
     }
 
     // A plan: its title, the start of it, and how to go ahead.
@@ -717,22 +821,33 @@ struct NotchNotificationView: View {
             .frame(height: Metrics.bodyLine, alignment: .leading)
             .padding(.top, Metrics.rowGap)
         let lines = Metrics.planLines(notification, panelWidth: panelWidth)
-        if lines.shown > 0, let plan = notification.detail {
+        if lines.shown > 0 {
             well(lines: lines.shown, lineHeight: Metrics.bodyLine, scrolls: lines.overflows) {
-                Text(plan)
+                Text(PlainText.plan(notification.fullText))
                     .font(Island.body)
                     .foregroundColor(Color.white.opacity(0.74))
                     .lineSpacing(2)
                     .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
             }
             .padding(.top, 10)
         }
-        HStack(spacing: 8) {
-            IslandButton(label: "In terminal", shortcut: "⌃⌥D", style: .secondary, hint: "Answer in the terminal, to give feedback") { onRespond?(.handOff) }
+        answerRow(placeholder: "What should change?", send: { onRespond?(.revisePlan($0)) }) {
             IslandButton(label: "Auto-accept", shortcut: nil, style: .secondary, hint: "Approve, and accept its edits without asking") { onRespond?(.approvePlan(acceptEdits: true)) }
-            IslandButton(label: "Approve", shortcut: "⌃⌥A", style: .primary, hint: "Approve the plan") { onRespond?(.approvePlan(acceptEdits: false)) }
+            IslandButton(label: "Approve", shortcut: "⌃⌥A", showsShortcut: true, style: .primary, hint: "Approve the plan") { onRespond?(.approvePlan(acceptEdits: false)) }
         }
-        .padding(.top, 12)
+        HStack(spacing: 14) {
+            if phase.noting {
+                quietText("Return sends it back to planning.")
+                Spacer(minLength: 0)
+            } else {
+                QuietButton(label: "Ask for changes", key: "R", help: "Say what to change, and it keeps planning (⌃⌥R)") { onNote?(true) }
+                Spacer(minLength: 0)
+                QuietButton(label: "Answer in terminal", key: "D", help: "Decide in the terminal instead (⌃⌥D)") { onRespond?(.handOff) }
+            }
+        }
+        .frame(height: Metrics.captionRow)
+        .padding(.top, Metrics.quietGap)
     }
 
     // Questions: the options as buttons, one question at a time.
@@ -751,16 +866,21 @@ struct NotchNotificationView: View {
         VStack(spacing: Metrics.optionGap) {
             ForEach(Array(question.options.enumerated()), id: \.offset) { offset, option in
                 OptionRow(option: option, multiSelect: question.multiSelect, selected: selected.contains(offset),
-                          shortcut: offset < 6 ? "⌃⌥\(offset + 1)" : nil) {
+                          number: isTour ? nil : offset + 1) {
                     choose(offset, in: questions)
                 }
             }
             if !isTour {
-                OtherAnswerField(text: Binding(get: { typed[index] ?? "" }, set: { typed[index] = $0 })) {
+                OtherAnswerField(text: Binding(get: { typed[index] ?? "" }, set: {
+                    typed[index] = $0
+                    // One answer: writing your own takes the tick off the option.
+                    if !question.multiSelect, !$0.isEmpty { picked[index] = nil }
+                }), onFocus: { onTyping?($0) }) {
                     // Return: a single choice goes straight in; a multi-select keeps
                     // it alongside the ticked ones until Send.
                     guard !(typed[index] ?? "").trimmingCharacters(in: .whitespaces).isEmpty else { return }
-                    if !question.multiSelect { picked[index] = [] ; advance(in: questions) }
+                    if !question.multiSelect { picked[index] = [] }
+                    if !question.multiSelect || questions.count == 1 { advance(in: questions) }
                 }
             }
         }
@@ -770,27 +890,27 @@ struct NotchNotificationView: View {
             choose(offset, in: questions)
         }
         .onChange(of: questionIndex, initial: true) { _, now in onQuestionShown?(now) }
-        if question.multiSelect {
+        if Metrics.hasSend(questions, question), !isTour {
+            let last = index + 1 == questions.count
+            let ready = last ? questions.indices.allSatisfy(isAnswered) : isAnswered(index)
             HStack(spacing: 8) {
-                IslandButton(label: "In \(answerElsewhere)", shortcut: nil, style: .secondary, hint: "Answer in \(answerElsewhere)") { onRespond?(.handOff) }
-                let hasAnswer = !selected.isEmpty || !(typed[index] ?? "").trimmingCharacters(in: .whitespaces).isEmpty
-                IslandButton(label: index + 1 < questions.count ? "Next" : "Send", shortcut: nil, style: .primary, hint: "Send these answers") {
-                    advance(in: questions)
+                if index == 0 {
+                    IslandButton(label: "In \(answerElsewhere)", shortcut: nil, style: .secondary, hint: "Answer in \(answerElsewhere)") { onRespond?(.handOff) }
+                } else {
+                    IslandButton(label: "Back", shortcut: nil, style: .secondary, hint: "The question before this one") {
+                        withAnimation(Island.press) { questionIndex = index - 1 }
+                    }
                 }
-                .disabled(!hasAnswer)
-                .opacity(hasAnswer ? 1 : 0.5)
+                IslandButton(label: last ? "Send" : "Next", shortcut: nil, style: .primary,
+                             hint: last ? "Sends your answers" : "The next question") { advance(in: questions) }
+                    .disabled(!ready)
+                    .opacity(ready ? 1 : 0.5)
             }
             .padding(.top, 12)
         } else if !isTour {
             HStack {
                 Spacer()
-                Button { onRespond?(.handOff) } label: {
-                    Text("Answer in \(answerElsewhere)")
-                        .font(Island.caption)
-                        .foregroundColor(Island.tertiary)
-                }
-                .buttonStyle(.plain)
-                .help("Ask it in \(answerElsewhere) instead")
+                QuietButton(label: "Answer in \(answerElsewhere)", help: "Ask it in \(answerElsewhere) instead") { onRespond?(.handOff) }
             }
             .frame(height: Metrics.captionRow)
             .padding(.top, 10)
@@ -805,22 +925,37 @@ struct NotchNotificationView: View {
         return tool.hasPrefix("mcp__") && parts.count >= 3 ? parts[1].capitalized : "terminal"
     }
 
+    private func isAnswered(_ index: Int) -> Bool {
+        !(picked[index] ?? []).isEmpty || !(typed[index] ?? "").trimmingCharacters(in: .whitespaces).isEmpty
+    }
+
     private func choose(_ option: Int, in questions: [AgentQuestion]) {
+        // The next question just slid in under the pointer: that click was for the last one.
+        guard Date().timeIntervalSince(advancedAt) > 0.35 else { return }
         let index = min(questionIndex, questions.count - 1)
         if questions[index].multiSelect {
             var set = picked[index] ?? []
             if set.contains(option) { set.remove(option) } else { set.insert(option) }
             picked[index] = set
-        } else {
-            picked[index] = [option]
-            typed[index] = nil          // a click is the answer, not click + half-typed text
-            advance(in: questions)
+            return
+        }
+        picked[index] = [option]
+        typed[index] = nil          // a click is the answer, not click + half-typed text
+        // One question goes straight off. Of several, the last waits for Send,
+        // so you can go back over them first.
+        if questions.count == 1 { advance(in: questions) }
+        else if index + 1 < questions.count {
+            advancedAt = Date()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
+                if questionIndex == index { advance(in: questions) }
+            }
         }
     }
 
     /// Next question, or send every answer once the last one is in.
     private func advance(in questions: [AgentQuestion]) {
         if questionIndex + 1 < questions.count {
+            advancedAt = Date()
             withAnimation(Island.press) { questionIndex += 1 }
             return
         }
@@ -858,11 +993,12 @@ struct NotchNotificationView: View {
                 // Title first; the project and branch join only when they fit
                 // whole, so nothing is ever cut to a stub.
                 ViewThatFits(in: .horizontal) {
-                    summaryMeta(project: true, branch: true)
-                    summaryMeta(project: true, branch: false)
-                    summaryMeta(project: false, branch: false)
+                    summaryMeta(branch: true, whole: true)
+                    summaryMeta(branch: false, whole: true)
+                    summaryMeta(branch: false, whole: false)
                 }
                 Spacer(minLength: 0)
+                if hovered { closeButton.transition(.opacity) }
                 if session != nil {
                     Image(systemName: "arrow.up.right")
                         .font(Island.glyph)
@@ -874,6 +1010,7 @@ struct NotchNotificationView: View {
                 }
             }
             .frame(height: Metrics.metaRow)
+            .animation(Island.press, value: hovered)
             .padding(.top, 6)
             }
 
@@ -905,7 +1042,22 @@ struct NotchNotificationView: View {
         }
     }
 
-    private func summaryMeta(project: Bool, branch showBranch: Bool) -> some View {
+    /// Close it without going anywhere.
+    private var closeButton: some View {
+        Button(action: onDismiss) {
+            Image(systemName: "xmark")
+                .font(Island.glyph)
+                .foregroundColor(Island.secondary)
+                .frame(width: 20, height: 20)
+                .background(Circle().fill(Color.white.opacity(0.07)))
+                .contentShape(Circle())
+        }
+        .buttonStyle(IslandPressStyle())
+        .help("Dismiss")
+        .accessibilityLabel("Dismiss")
+    }
+
+    private func summaryMeta(branch showBranch: Bool, whole: Bool) -> some View {
         HStack(spacing: 8) {
             if let session {
                 AgentMark(agent: session.agentSource, size: 11).padding(.horizontal, -2)
@@ -914,23 +1066,19 @@ struct NotchNotificationView: View {
                 .font(Island.meta)
                 .foregroundColor(Island.secondary)
                 .lineLimit(1)
-            if project, session?.taskTitle != nil, let projectName {
-                Text(projectName)
+                .fixedSize(horizontal: whole, vertical: false)
+            if session?.taskTitle != nil, let place {
+                Text(place)
                     .font(Island.meta)
                     .foregroundColor(Island.tertiary)
                     .lineLimit(1)
-                    .fixedSize()
+                    .truncationMode(.middle)
+                    .fixedSize(horizontal: whole, vertical: false)
             }
             if showBranch, let branch {
                 BranchLabel(branch: branch).fixedSize()
             }
         }
-    }
-
-    /// "0:12" — how long the agent has been waiting on you.
-    static func waitLabel(_ seconds: TimeInterval) -> String {
-        let s = max(0, Int(seconds))
-        return s >= 3600 ? "\(s/3600)h \((s%3600)/60)m" : "\(s/60):\(String(format: "%02d", s%60))"
     }
 
     // MARK: - Animation
@@ -949,33 +1097,44 @@ struct NotchNotificationView: View {
 // MARK: - Buttons
 
 /// Equal-width pill button. Primary is white on black, like the system's own
-/// notch controls; secondary sits quietly on the card.
+/// notch controls; secondary sits quietly on the card; danger is the second,
+/// deliberate press on something hard to undo.
 struct IslandButton: View {
-    enum Style { case primary, secondary }
+    enum Style { case primary, secondary, danger }
 
     let label: String
     let shortcut: String?
+    /// Print the shortcut, faintly, beside the word (else it's only in the tooltip).
+    var showsShortcut = false
     let style: Style
     var hint: String? = nil
     let action: () -> Void
 
     @State private var hovered = false
+    @ObservedObject private var hints = ShortcutHints.shared
+
+    private var ink: Color { style == .secondary ? Island.primary : .black }
+
+    private var fill: Color {
+        switch style {
+        case .primary: return Color.white.opacity(hovered ? 1 : 0.94)
+        case .secondary: return hovered ? Island.controlHover : Island.control
+        case .danger: return Color(hex: "FF8A80").opacity(hovered ? 1 : 0.94)
+        }
+    }
 
     var body: some View {
         Button(action: action) {
-            // Just the word: the shortcut lives in the tooltip, not the label.
-            Text(label)
-                .font(Island.button)
-                .lineLimit(1)
-            .foregroundColor(style == .primary ? Color.black : Island.primary)
+            HStack(spacing: 6) {
+                Text(label).font(Island.button).lineLimit(1)
+                if showsShortcut || hints.held, let shortcut, shortcut.hasPrefix("⌃") {
+                    Text(shortcut).font(Island.caption).opacity(0.5).fixedSize()
+                }
+            }
+            .foregroundColor(ink)
             .frame(maxWidth: .infinity)
             .frame(height: NotchNotificationView.Metrics.buttonHeight)
-            .background(
-                Capsule(style: .continuous)
-                    .fill(style == .primary
-                          ? Color.white.opacity(hovered ? 1 : 0.94)
-                          : (hovered ? Island.controlHover : Island.control))
-            )
+            .background(Capsule(style: .continuous).fill(fill))
             .contentShape(Capsule())
         }
         .buttonStyle(IslandPressStyle())
@@ -984,6 +1143,69 @@ struct IslandButton: View {
         .help(shortcut.map { "\(label) (\($0))" } ?? label)
         .accessibilityLabel(label)
         .accessibilityHint(hint ?? "")
+    }
+}
+
+/// A round button beside the pill ones, for the choice made less often.
+struct IslandIconButton: View {
+    let icon: String
+    let help: String
+    let label: String
+    /// It's on: white, like the primary button.
+    var selected = false
+    let action: () -> Void
+
+    @State private var hovered = false
+
+    var body: some View {
+        let size = NotchNotificationView.Metrics.buttonHeight
+        Button(action: action) {
+            Image(systemName: icon)
+                .font(.system(size: Island.smallSize, weight: .semibold))
+                .foregroundColor(selected ? .black : (hovered ? Island.primary : Island.secondary))
+                .frame(width: size, height: size)
+                .background(Circle().fill(selected ? Color.white.opacity(0.94) : (hovered ? Island.controlHover : Island.control)))
+                .contentShape(Circle())
+        }
+        .buttonStyle(IslandPressStyle())
+        .onHover { hovered = $0 }
+        .animation(Island.press, value: hovered)
+        .help(help)
+        .accessibilityLabel(label)
+    }
+}
+
+/// A small text button for the line under the main ones.
+struct QuietButton: View {
+    let label: String
+    /// Its letter, shown while ⌃⌥ is held.
+    var key: String? = nil
+    let help: String
+    var onHover: ((Bool) -> Void)? = nil
+    let action: () -> Void
+
+    @State private var hovered = false
+    @ObservedObject private var hints = ShortcutHints.shared
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                Text(label)
+                if hints.held, let key { Text(key).opacity(0.55) }
+            }
+                .font(Island.caption.weight(.semibold))
+                .foregroundColor(hovered ? Island.primary : Island.secondary)
+                .fixedSize()
+                // A comfortable target around small text.
+                .padding(.vertical, 6)
+                .contentShape(Rectangle())
+                .padding(.vertical, -6)
+        }
+        .buttonStyle(.plain)
+        .onHover { hovered = $0; onHover?($0) }
+        .animation(Island.press, value: hovered)
+        .help(help)
+        .accessibilityHint(help)
     }
 }
 
@@ -1012,7 +1234,7 @@ struct DeckChip: View {
                     .lineLimit(1)
                     .fixedSize()
                 TimelineView(.periodic(from: .now, by: 1)) { ctx in
-                    Text(NotchNotificationView.waitLabel(ctx.date.timeIntervalSince(entry.since)))
+                    Text(ElapsedFormatter.calm(Int(ctx.date.timeIntervalSince(entry.since))))
                         .font(Island.numeric)
                         .foregroundColor(Island.tertiary)
                 }
@@ -1060,16 +1282,18 @@ struct OptionRow: View {
     let option: AgentQuestion.Option
     let multiSelect: Bool
     let selected: Bool
-    var shortcut: String? = nil
+    /// Its number, for ⌃⌥1 to ⌃⌥6.
+    var number: Int? = nil
     let action: () -> Void
 
     private var tooltip: String {
-        let text = option.description.isEmpty ? option.label : option.description
-        guard let shortcut else { return text }
-        return text + " (" + shortcut + ")"
+        let text = option.description.isEmpty ? option.label : "\(option.label): \(option.description)"
+        guard let number else { return text }
+        return "\(text) (⌃⌥\(number))"
     }
 
     @State private var hovered = false
+    @ObservedObject private var hints = ShortcutHints.shared
 
     var body: some View {
         Button(action: action) {
@@ -1092,8 +1316,16 @@ struct OptionRow: View {
                     }
                 }
                 Spacer(minLength: 0)
+                if let number {
+                    Text("\(number)")
+                        .font(Island.numeric)
+                        .foregroundColor(selected || hovered || hints.held ? Island.primary : Island.faint)
+                        .frame(width: 18, height: 18)
+                        .accessibilityHidden(true)
+                }
             }
-            .padding(.horizontal, 12)
+            .padding(.leading, 12)
+            .padding(.trailing, number == nil ? 12 : 9)
             .frame(height: NotchNotificationView.Metrics.optionHeight(option))
             .frame(maxWidth: .infinity)
             .background(
@@ -1146,6 +1378,9 @@ struct OtherAnswerField: View {
     @Binding var text: String
     var placeholder = "Something else…"
     var icon = "pencil"
+    var height = NotchNotificationView.Metrics.otherHeight
+    /// Ready to type in as soon as it shows (it was just asked for).
+    var focusesAtOnce = false
     var onFocus: ((Bool) -> Void)? = nil
     let onSubmit: () -> Void
 
@@ -1178,7 +1413,7 @@ struct OtherAnswerField: View {
             }
         }
         .padding(.horizontal, 12)
-        .frame(height: NotchNotificationView.Metrics.otherHeight)
+        .frame(height: height)
         .frame(maxWidth: .infinity)
         .background(
             RoundedRectangle(cornerRadius: Island.wellRadius, style: .continuous)
@@ -1191,6 +1426,7 @@ struct OtherAnswerField: View {
         .contentShape(Rectangle())
         .onTapGesture { focus() }
         .onChange(of: focused) { _, now in onFocus?(now) }
+        .onAppear { if focusesAtOnce { DispatchQueue.main.async(execute: focus) } }
         .onReceive(NotificationCenter.default.publisher(for: .notchFocusField)) { _ in focus() }
         .accessibilityLabel(placeholder)
     }

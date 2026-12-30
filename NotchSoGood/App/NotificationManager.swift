@@ -10,7 +10,6 @@ class NotificationManager: ObservableObject {
         didSet {
             UserDefaults.standard.set(soundEnabled, forKey: "soundEnabled")
             SoundManager.shared.isEnabled = soundEnabled
-        SoundManager.shared.onlyWhenBlocked = soundOnlyWhenBlocked
         }
     }
     /// Sound only for what blocks an agent (approvals, questions, errors).
@@ -64,6 +63,30 @@ class NotificationManager: ObservableObject {
         }
     }
 
+    /// Don't announce a finished turn when its window is already in front of you.
+    @Published var quietWhenWatching: Bool {
+        didSet { UserDefaults.standard.set(quietWhenWatching, forKey: "quietWhenWatching") }
+    }
+    /// Over another app's full screen, show only what needs an answer.
+    @Published var quietInFullScreen: Bool {
+        didSet { UserDefaults.standard.set(quietInFullScreen, forKey: "quietInFullScreen") }
+    }
+    /// "Quiet for an hour": no sounds and no finished cards until then.
+    /// Approvals and questions still show, silently.
+    @Published var quietUntil: Date? {
+        didSet {
+            SoundManager.shared.quietUntil = quietUntil
+            quietTimer?.invalidate()
+            quietTimer = quietUntil.map { until in
+                Timer.scheduledTimer(withTimeInterval: max(0, until.timeIntervalSinceNow), repeats: false) { [weak self] _ in
+                    Task { @MainActor in self?.quietUntil = nil }
+                }
+            }
+        }
+    }
+    private var quietTimer: Timer?
+    var isQuiet: Bool { quietUntil.map { $0 > Date() } ?? false }
+
     /// True when any session is waiting on the user (drives menu bar attention state).
     var needsAttention: Bool {
         activeSessions.contains { $0.status == .needsInput || $0.status == .needsPermission }
@@ -76,6 +99,15 @@ class NotificationManager: ObservableObject {
         var description: String    // short task description
         var status: SessionStatus
         let startTime: Date
+    }
+
+    /// How a session's last turn ended, kept until you've seen it or it moves on.
+    struct FinishedTurn: Equatable {
+        let message: String
+        let at: Date
+        let canReply: Bool
+        /// You've opened, answered or read its card.
+        var seen = false
     }
 
     struct SessionInfo: Identifiable, Equatable {
@@ -102,6 +134,14 @@ class NotificationManager: ObservableObject {
         var turnTests: String?
         /// The agent's own checklist (Codex's plan, Claude's task list), when it keeps one.
         var plan: [PlanStep] = []
+        /// Since when it's been waiting on you.
+        var waitingSince: Date?
+        /// It's asking in its own terminal, not on a card (the card was sent
+        /// there, or ran out of time).
+        var waitingInTerminal = false
+        var finished: FinishedTurn?
+        /// A finished turn you haven't looked at yet.
+        var isUnread: Bool { status == .completed && finished?.seen == false }
         /// How full its context is (tokens used, window), and whether the
         /// window is known or assumed (200k).
         var context: ContextUsage?
@@ -152,7 +192,8 @@ class NotificationManager: ObservableObject {
     /// Resolved display per session. The AX query behind this is far too costly
     /// to repeat on every hook event, and the answer only changes when the user
     /// drags a window to another screen.
-    private var displayCache: [String: (id: CGDirectDisplayID, at: Date)] = [:]
+    /// Nil: asked, and couldn't tell (then the notch's own screen is used).
+    private var displayCache: [String: (id: CGDirectDisplayID?, at: Date)] = [:]
     /// A window moving to another display almost always goes with switching
     /// apps, which clears the cache (see init); between switches the answer
     /// holds, and asking costs Accessibility round trips on the main thread.
@@ -164,14 +205,14 @@ class NotificationManager: ObservableObject {
         guard followActiveDisplay, let session else { return nil }
 
         if let hit = displayCache[session.id], Date().timeIntervalSince(hit.at) < displayCacheTTL {
-            return NotchGeometry.screen(withDisplayID: hit.id)
+            return hit.id.flatMap(NotchGeometry.screen(withDisplayID:))
         }
-        guard let screen = DisplayRouter.screen(
+        // One screen: nothing to work out, and nothing to ask Accessibility.
+        let screen = NSScreen.screens.count < 2 ? nil : DisplayRouter.screen(
             sourcePid: session.sourcePid,
             sourceBundleId: session.sourceBundleId
-        ) else { return nil }
-
-        displayCache[session.id] = (screen.displayID, Date())
+        )
+        displayCache[session.id] = (screen?.displayID, Date())
         return screen
     }
 
@@ -184,7 +225,11 @@ class NotificationManager: ObservableObject {
     private var sessionTimeoutTimers: [String: Timer] = [:]
     private let sessionTimeoutInterval: TimeInterval = 3600 // 1 hour without any activity
     private var nudgeTimers: [String: Timer] = [:]
-    private let nudgeInterval: TimeInterval = 120
+    /// Shortened by the state check (see StateCheck.swift).
+    static var nudgeInterval: TimeInterval = 120
+    /// Sessions that ended a moment ago: their last background events can still
+    /// arrive, and must not bring them back.
+    private var recentlyEnded: [String: Date] = [:]
 
     // Anti-spam: Claude Code re-fires idle/permission Notification events every
     // ~60s while waiting. Without this, every re-fire is a fresh popup + sound.
@@ -221,6 +266,12 @@ class NotificationManager: ObservableObject {
             defaults.set(true, forKey: "followActiveDisplay")
         }
 
+        if defaults.object(forKey: "quietWhenWatching") == nil {
+            defaults.set(true, forKey: "quietWhenWatching")
+        }
+
+        quietWhenWatching = defaults.bool(forKey: "quietWhenWatching")
+        quietInFullScreen = defaults.bool(forKey: "quietInFullScreen")
         soundEnabled = defaults.bool(forKey: "soundEnabled")
         soundOnlyWhenBlocked = defaults.bool(forKey: "soundOnlyWhenBlocked")
         hideFromCapture = defaults.bool(forKey: "hideFromCapture")
@@ -314,9 +365,14 @@ class NotificationManager: ObservableObject {
         sourcePid: pid_t? = nil,
         permissionMode: PermissionMode? = nil,
         sourceApp: String? = nil,
-        model: String? = nil
+        model: String? = nil,
+        startsSession: Bool = false
     ) -> Int? {
         guard let sid = NotchNotification.nonEmpty(sessionId) else { return nil }
+        if let ended = recentlyEnded[sid] {
+            if !startsSession, Date().timeIntervalSince(ended) < 10 { return nil }
+            recentlyEnded[sid] = nil
+        }
 
         // Cancel any pending end for this session
         endSessionWorkItems[sid]?.cancel()
@@ -366,8 +422,8 @@ class NotificationManager: ObservableObject {
         activeSessions.append(session)
         Telemetry.shared.noteSession(agent: session.agentSource)
 
-        // Start watching JSONL file for interrupts
-        SessionFileWatcher.shared.startWatching(sessionId: sid, cwd: resolvedCwd)
+        // Claude's transcript says when a turn was interrupted.
+        if session.agentSource == .claude { SessionFileWatcher.shared.startWatching(sessionId: sid, cwd: resolvedCwd) }
 
         // Safety timeout — auto-end session after 1 hour of silence to prevent zombie pills
         resetSessionTimeout(sessionId: sid)
@@ -390,7 +446,8 @@ class NotificationManager: ObservableObject {
             sourcePid: sourcePid,
             permissionMode: permissionMode,
             sourceApp: sourceApp,
-            model: model
+            model: model,
+            startsSession: true
         )
         refreshPill()
     }
@@ -419,7 +476,10 @@ class NotificationManager: ObservableObject {
     func endSession(sessionId: String?) {
         guard let sid = NotchNotification.nonEmpty(sessionId) else { return }
 
+        if activeSessions.contains(where: { $0.id == sid }) { recentlyEnded[sid] = Date() }
+        recentlyEnded = recentlyEnded.filter { Date().timeIntervalSince($0.value) < 10 }
         activeSessions.removeAll { $0.id == sid }
+        contextWarned.remove(sid)
         endSessionWorkItems.removeValue(forKey: sid)
         sessionTimeoutTimers[sid]?.invalidate()
         sessionTimeoutTimers.removeValue(forKey: sid)
@@ -458,17 +518,15 @@ class NotificationManager: ObservableObject {
         !activeSessions.isEmpty
     }
 
-    // Back-compat helpers
-    var activeSessionId: String? { primarySession?.id }
-    var sessionStartTime: Date? { primarySession?.startTime }
-
     // MARK: - Notifications
 
-    func updateSessionStatus(sessionId: String?, status: SessionStatus, message: String? = nil) {
+    /// `blocked` is false when it's waiting because you stopped it: true to say
+    /// so, but nothing to remind you about.
+    func updateSessionStatus(sessionId: String?, status: SessionStatus, message: String? = nil, blocked: Bool = true) {
         guard let sid = NotchNotification.nonEmpty(sessionId),
               let idx = adoptSession(sessionId: sid) else { return }
         let oldStatus = activeSessions[idx].status
-        activeSessions[idx].status = status
+        setStatus(status, at: idx)
         // Session moved on — the previous waiting spell is over, unmute its alerts
         if status == .running || status == .completed {
             clearPopupState(sessionId: sid)
@@ -488,9 +546,49 @@ class NotificationManager: ObservableObject {
         // Only arm the nudge when ENTERING a waiting state — repeated same-status
         // events (Claude re-fires them every minute) must not re-arm it.
         if oldStatus != status {
-            scheduleNudgeIfNeeded(sessionId: sid, status: status)
+            scheduleNudgeIfNeeded(sessionId: sid, status: blocked ? status : .running)
         }
         refreshPill()
+    }
+
+    /// Every status change goes through here, so what hangs off it (how long
+    /// it's waited, whether it's unread) can't be forgotten.
+    private func setStatus(_ status: SessionStatus, at idx: Int) {
+        let waiting = status == .needsInput || status == .needsPermission
+        if !waiting {
+            activeSessions[idx].waitingSince = nil
+            activeSessions[idx].waitingInTerminal = false
+        } else if activeSessions[idx].waitingSince == nil {
+            activeSessions[idx].waitingSince = Date()
+        }
+        if status != .completed { activeSessions[idx].finished = nil }
+        activeSessions[idx].status = status
+    }
+
+    /// You've read (or answered, or gone to) a finished session: no longer unread.
+    func markSeen(sessionId: String?) {
+        guard let idx = activeSessions.firstIndex(where: { $0.id == sessionId }),
+              activeSessions[idx].finished?.seen == false else { return }
+        activeSessions[idx].finished?.seen = true
+        refreshPill()
+    }
+
+    /// Bring a finished session's card back, to read it again or reply.
+    func reopenFinished(sessionId: String) {
+        guard let session = activeSessions.first(where: { $0.id == sessionId }), let finished = session.finished else { return }
+        windowController.showNotification(
+            NotchNotification(type: .complete, message: finished.message, sessionId: sessionId,
+                              canReply: finished.canReply && Replies.shared.listening.contains(sessionId)),
+            sessionSourceBundleId: session.sourceBundleId, sessionCwd: session.cwd,
+            sessionSourcePid: session.sourcePid, screen: targetScreen(for: session), asked: true
+        )
+    }
+
+    /// Go to where a session runs.
+    func open(session: SessionInfo) {
+        markSeen(sessionId: session.id)
+        TerminalLauncher.focusClaudeCode(sessionId: session.id, sourceBundleId: session.sourceBundleId,
+                                         cwd: session.cwd, sourcePid: session.sourcePid)
     }
 
     // MARK: - Popup dedupe / mute
@@ -511,16 +609,21 @@ class NotificationManager: ObservableObject {
         mutedKeys.insert(popupKey(sessionId, type))
     }
 
-    /// A permission request was answered (or timed out) — the session is running
-    /// again, not waiting on us. Without this the row stayed "Needs approval"
-    /// forever whenever no PostToolUse followed: denials, interrupts, and tools
-    /// that error out never send one.
-    func permissionResolved(sessionId: String?) {
+    /// One of a session's cards is gone: answered, withdrawn, or (with
+    /// `stillWaitingInTerminal`) now asking in the agent's own prompt. The
+    /// session is only running again once nothing of its is waiting.
+    func permissionResolved(sessionId: String?, stillWaitingInTerminal: Bool = false) {
         guard let sid = NotchNotification.nonEmpty(sessionId),
               let idx = activeSessions.firstIndex(where: { $0.id == sid }) else { return }
-        if activeSessions[idx].status == .needsPermission {
-            activeSessions[idx].status = .running
+        guard !PermissionServer.shared.hasPending(sessionId: sid) else { return }
+        if stillWaitingInTerminal, [.needsPermission, .running].contains(activeSessions[idx].status) {
+            setStatus(.needsPermission, at: idx)
+            activeSessions[idx].waitingInTerminal = true
+            scheduleNudgeIfNeeded(sessionId: sid, status: .needsPermission)
+            refreshPill()
+            return
         }
+        if activeSessions[idx].status == .needsPermission { setStatus(.running, at: idx) }
         nudgeTimers[sid]?.invalidate()
         nudgeTimers.removeValue(forKey: sid)
         clearPopupState(sessionId: sid)
@@ -548,14 +651,23 @@ class NotificationManager: ObservableObject {
         nudgeTimers.removeValue(forKey: sid)
         guard nudgeEnabled, status == .needsInput || status == .needsPermission else { return }
 
-        nudgeTimers[sid] = Timer.scheduledTimer(withTimeInterval: nudgeInterval, repeats: false) { [weak self] _ in
+        nudgeTimers[sid] = Timer.scheduledTimer(withTimeInterval: Self.nudgeInterval, repeats: false) { [weak self] _ in
             Task { @MainActor in
                 guard let self,
                       let session = self.activeSessions.first(where: { $0.id == sid }),
                       session.status == .needsInput || session.status == .needsPermission else { return }
+                // Its card is already up (or next in line): a second one saying
+                // so would only pile on. Sound it again instead.
+                if PermissionServer.shared.hasPending(sessionId: sid) {
+                    SoundManager.shared.play(for: .permission)
+                    return
+                }
+                guard !self.isQuiet else { return }
                 let notification = NotchNotification(
                     type: .general,
-                    message: "\(session.projectName) can't continue until you answer.",
+                    message: session.waitingInTerminal
+                        ? "\(session.projectName) is asking in its own window, and can't continue until you answer."
+                        : "\(session.projectName) can't continue until you answer.",
                     title: NotchNotification.nudgeTitle,
                     sessionId: sid
                 )
@@ -568,6 +680,16 @@ class NotificationManager: ObservableObject {
                 )
             }
         }
+    }
+
+    /// Claude Code's "waiting for your input", a minute after a turn ends. The
+    /// finished card already said that, so it only means something for a
+    /// session we thought was still working.
+    func handleIdlePrompt(_ notification: NotchNotification) {
+        guard let session = activeSessions.first(where: { $0.id == notification.sessionId }),
+              session.status == .running, session.activeToolName == nil,
+              session.subagents.allSatisfy({ $0.status != .running }) else { return }
+        handleNotification(notification)
     }
 
     func handleNotification(_ notification: NotchNotification) {
@@ -583,10 +705,9 @@ class NotificationManager: ObservableObject {
 
         let isRepeat = isRepeatPopup(notification)
 
-        // Track the session even if we missed its SessionStart
-        if notification.sessionId != nil {
-            adoptSession(sessionId: notification.sessionId)
-        }
+        // Track the session even if we missed its SessionStart. (Nil: it has
+        // just ended, and this is one of its last events landing late.)
+        if notification.sessionId != nil, adoptSession(sessionId: notification.sessionId) == nil { return }
 
         // Update session status based on notification type
         if let sid = notification.sessionId {
@@ -595,7 +716,15 @@ class NotificationManager: ObservableObject {
                 updateSessionStatus(sessionId: sid, status: .needsInput, message: notification.message)
             case .permission:
                 updateSessionStatus(sessionId: sid, status: .needsPermission, message: notification.message)
+                if !notification.isInteractivePermission, !PermissionServer.shared.hasPending(sessionId: sid),
+                   let idx = activeSessions.firstIndex(where: { $0.id == sid }) {
+                    activeSessions[idx].waitingInTerminal = true
+                }
             case .complete:
+                if let idx = activeSessions.firstIndex(where: { $0.id == sid }) {
+                    activeSessions[idx].finished = FinishedTurn(message: notification.message, at: notification.timestamp,
+                                                                canReply: notification.canReply)
+                }
                 updateSessionStatus(sessionId: sid, status: .completed, message: notification.message)
             case .error:
                 updateSessionStatus(sessionId: sid, status: .failed, message: notification.message)
@@ -623,7 +752,18 @@ class NotificationManager: ObservableObject {
         // would double-alert for the same approval — the card already covers it.
         if notification.type == .permission,
            !notification.isInteractivePermission,
-           PermissionServer.shared.pendingCount > 0 {
+           PermissionServer.shared.hasPending(sessionId: notification.sessionId) {
+            return
+        }
+
+        // Quiet for an hour: only what an agent is stuck on gets a card.
+        if isQuiet, notification.type == .complete || notification.type == .general { return }
+
+        // You're looking at it: you saw it finish.
+        if notification.type == .complete, quietWhenWatching,
+           let session = activeSessions.first(where: { $0.id == notification.sessionId }),
+           SessionVisibility.isInFront(session, among: activeSessions) {
+            markSeen(sessionId: session.id)
             return
         }
 
@@ -689,7 +829,8 @@ class NotificationManager: ObservableObject {
         toolDetail: String?,
         cwd: String? = nil,
         sourcePid: pid_t? = nil,
-        permissionMode: PermissionMode? = nil
+        permissionMode: PermissionMode? = nil,
+        at: Date = Date()
     ) {
         guard let sid = NotchNotification.nonEmpty(sessionId),
               let idx = adoptSession(
@@ -698,11 +839,12 @@ class NotificationManager: ObservableObject {
                 sourcePid: sourcePid,
                 permissionMode: permissionMode
               ) else { return }
+        // Reporting hooks run in the background, so one can land after the
+        // turn it belongs to is over.
+        if let finished = activeSessions[idx].finished, at < finished.at { return }
         activeSessions[idx].activeToolName = toolName
         activeSessions[idx].activeToolDetail = toolDetail
-        if activeSessions[idx].status != .needsPermission {
-            activeSessions[idx].status = .running
-        }
+        if !PermissionServer.shared.hasPending(sessionId: sid) { setStatus(.running, at: idx) }
         refreshPill()
     }
 
@@ -731,10 +873,11 @@ class NotificationManager: ObservableObject {
         if !edited.isEmpty { activeSessions[idx].turnEdited.formUnion(edited.prefix(200)) }
         if tests == "passed" || tests == "failed" { activeSessions[idx].turnTests = tests }
         let current = activeSessions[idx].status
-        // A question answered in the host app ends with its tool returning.
-        if current == .needsPermission || current == .compacting
+        // A question answered in the host app ends with its tool returning. Another
+        // tool finishing says nothing about a card that's still waiting.
+        if (current == .needsPermission && !PermissionServer.shared.hasPending(sessionId: sid)) || current == .compacting
             || (current == .needsInput && toolName.hasSuffix("AskUserQuestion")) {
-            activeSessions[idx].status = .running
+            setStatus(.running, at: idx)
         }
         refreshPill()
     }
@@ -788,7 +931,8 @@ class NotificationManager: ObservableObject {
                 sessionId: sid,
                 cwd: cwd,
                 sourcePid: sourcePid,
-                permissionMode: permissionMode
+                permissionMode: permissionMode,
+                startsSession: true
               ) else { return }
 
         activeSessions[idx].taskTitle = TaskTitle.update(current: activeSessions[idx].taskTitle, prompt: promptTitle)
@@ -890,16 +1034,16 @@ class NotificationManager: ObservableObject {
         guard let sid = NotchNotification.nonEmpty(sessionId),
               activeSessions.contains(where: { $0.id == sid }) else { return }
         for reqId in PermissionServer.shared.pendingRequestIds(for: sid) {
-            PermissionServer.shared.handOffToTerminal(requestId: reqId)
+            PermissionServer.shared.withdraw(requestId: reqId)
         }
-        updateSessionStatus(sessionId: sid, status: .needsInput)
+        updateSessionStatus(sessionId: sid, status: .needsInput, blocked: false)
     }
 
     // MARK: - Auto-setup
 
     /// Bump when the hook bridge's wire format or command line changes, so an
     /// upgrade reinstalls hooks even if the app version didn't move.
-    private static let hooksSchemaVersion = 12
+    private static let hooksSchemaVersion = 14
 
     /// Install hooks on first launch, on version updates, and whenever the hook
     /// bridge itself changes shape.
@@ -917,44 +1061,64 @@ class NotificationManager: ObservableObject {
         }
     }
 
-    /// Whether the last hook install worked; the menu shows a note if not.
-    @Published var hooksInstallFailed = false
+    /// Why the last hook install didn't work, if it didn't; the menu says so.
+    @Published var hookProblem: HookProblem?
 
-    /// Runs both installers off the main thread and reports whether they
-    /// succeeded. The Codex one skips itself when Codex isn't installed.
+    /// One install at a time: launch, a repair and a click can overlap.
+    private static let installQueue = DispatchQueue(label: "com.notchsogood.hooks", qos: .utility)
+
+    /// Puts the hooks in for every agent that's on, and takes them out for any
+    /// that's off, away from the main thread. An agent that isn't on this Mac
+    /// is skipped by its installer.
     func installHooks(completion: ((Bool) -> Void)? = nil) {
-        let scripts = ["install-hooks", "install-codex-hooks", "install-gemini-hooks"].compactMap {
-            Bundle.main.path(forResource: $0, ofType: "sh")
-        }
-        DispatchQueue.global(qos: .utility).async {
-            var ok = !scripts.isEmpty
-            for script in scripts {
+        let jobs = AgentLink.allCases.map { (agent: $0, script: Bundle.main.path(forResource: $0.script, ofType: "sh")) }
+        Self.installQueue.async {
+            var problem: HookProblem?
+            var failed: [AgentLink] = []
+            for job in jobs {
+                guard let script = job.script else { failed.append(job.agent); continue }
                 let task = Process()
                 task.executableURL = URL(fileURLWithPath: "/bin/bash")
-                task.arguments = [script]
+                task.arguments = [script] + (job.agent.isOn ? [] : ["--remove"])
                 task.standardOutput = FileHandle.nullDevice
                 task.standardError = FileHandle.nullDevice
                 do {
                     try task.run()
                     task.waitUntilExit()
-                    if task.terminationStatus != 0 { ok = false }
+                    if task.terminationStatus == 3 { problem = .needsTools; break }
+                    if task.terminationStatus != 0 { failed.append(job.agent) }
                 } catch {
-                    ok = false
+                    failed.append(job.agent)
                 }
             }
+            if problem == nil, !failed.isEmpty { problem = .failed(failed) }
             DispatchQueue.main.async {
-                self.hooksInstallFailed = !ok
-                completion?(ok)
+                self.hookProblem = problem
+                completion?(problem == nil)
             }
         }
+    }
+
+    /// Connect or disconnect one agent, and keep it that way.
+    func setAgent(_ agent: AgentLink, on: Bool) {
+        agent.isOn = on
+        objectWillChange.send()
+        installHooks()
+        UsageLimitsStore.shared.refresh(force: true)
+    }
+
+    /// Opens Apple's own installer for the Command Line Tools.
+    func installTools() {
+        _ = try? Process.run(URL(fileURLWithPath: "/usr/bin/xcode-select"), arguments: ["--install"])
     }
 
     // MARK: - Permission requests (from PermissionServer)
 
     /// A card that waits for an answer: a tool to approve, a plan, a question.
     func showWaitingCard(requestId: String, toolName: String, interaction: CardInteraction,
-                         detail: String?, description: String?, sessionId: String?) {
+                         detail: String?, description: String?, sessionId: String?, facts: RequestFacts = RequestFacts()) {
         Tour.shared.yield()
+        let agent = activeSessions.first { $0.id == sessionId }?.agentSource ?? .claude
         let enabled: Bool
         let title: String
         let message: String
@@ -962,12 +1126,9 @@ class NotificationManager: ObservableObject {
         switch interaction {
         case .permission:
             enabled = showOnPermission
-            // A file change's detail is its path, then the -/+ lines: summarise the path.
-            let firstLine = (detail ?? "").components(separatedBy: "\n").first ?? ""
-            let (action, short) = Self.sanitizePermission(toolName: toolName, toolInput: firstLine)
-            title = action
-            message = NotchNotification.nonEmpty(description) ?? short
-            if body == nil { body = short }
+            title = "\(agent == .unknown ? "Your agent" : agent.displayName) wants to \(RequestTitle.action(tool: toolName, detail: detail, replacesFile: facts.replacesFile))"
+            message = NotchNotification.nonEmpty(description) ?? NotchNotification.nonEmpty(detail) ?? "It didn't say more than that."
+            if body == nil { body = message }
         case .plan:
             enabled = showOnQuestion
             let summary = CardText.planSummary(detail ?? "")
@@ -991,7 +1152,7 @@ class NotificationManager: ObservableObject {
             updateSessionStatus(sessionId: sessionId, status: .needsPermission, message: title)
         }
 
-        let notification = NotchNotification(
+        var notification = NotchNotification(
             type: .permission,
             message: message,
             title: title,
@@ -1001,6 +1162,7 @@ class NotificationManager: ObservableObject {
             detail: body,
             interaction: interaction
         )
+        notification.facts = facts
         let session = activeSessions.first(where: { $0.id == sessionId })
         windowController.showNotification(
             notification,
@@ -1009,134 +1171,6 @@ class NotificationManager: ObservableObject {
             sessionSourcePid: session?.sourcePid,
             screen: targetScreen(for: session)
         )
-    }
-
-    /// Action label and a one-line summary for a tool. The card shows the full
-    /// command or path separately; this is only the title and fallback text.
-    static func sanitizePermission(toolName: String, toolInput: String) -> (action: String, detail: String) {
-        switch toolName {
-        case "Bash":
-            let cmd = toolInput.trimmingCharacters(in: .whitespacesAndNewlines)
-            let short = Self.shortCommand(cmd)
-            return ("Run command", short)
-
-        case "Edit":
-            return ("Edit file", Self.shortPath(toolInput))
-
-        case "Write":
-            return ("Create file", Self.shortPath(toolInput))
-
-        case "NotebookEdit":
-            return ("Edit notebook", Self.shortPath(toolInput))
-
-        case "CronCreate":
-            return ("Create cron job", toolInput.isEmpty ? "Scheduled task" : String(toolInput.prefix(80)))
-
-        case "CronDelete":
-            return ("Delete cron job", toolInput.isEmpty ? "Scheduled task" : String(toolInput.prefix(80)))
-
-        default:
-            // MCP write tools or unknown
-            let friendly = Self.friendlyMcpName(toolName)
-            let detail = toolInput.isEmpty ? "Waiting for approval" : String(toolInput.prefix(100))
-            return (friendly, detail)
-        }
-    }
-
-    /// Extract just the meaningful command from a potentially long bash string.
-    /// "cd /long/path && git commit -m 'foo'" → "git commit -m 'foo'"
-    /// "INPUT=$(cat); eval ..." → first recognizable command
-    private static func shortCommand(_ raw: String) -> String {
-        let cmd = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cmd.isEmpty else { return "Terminal command" }
-
-        // If the input looks like raw JSON (hook sent unsanitized data), extract something useful
-        if cmd.hasPrefix("{") || cmd.contains("\"tool_name\"") || cmd.contains("\"tool_input\"") {
-            return "Terminal command"
-        }
-
-        // Split on && or ; and take the last meaningful segment
-        let segments = cmd.components(separatedBy: "&&")
-            .flatMap { $0.components(separatedBy: ";") }
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { seg in
-                let lower = seg.lowercased()
-                // Skip noise: cd, variable assignments, echo of JSON, pipe chains
-                return !seg.isEmpty
-                    && !lower.hasPrefix("cd ")
-                    && !lower.hasPrefix("input=")
-                    && !lower.hasPrefix("eval ")
-                    && !lower.hasPrefix("export ")
-                    && !lower.hasPrefix("echo '{")
-                    && !lower.hasPrefix("echo \"{")
-                    && !(lower.hasPrefix("echo ") && lower.contains("tool_name"))
-            }
-
-        let best = segments.last ?? "Terminal command"
-
-        // If we filtered everything out, show generic
-        if best == cmd && best.count > 100 {
-            // Try to get first word as the command name
-            let firstWord = best.split(separator: " ").first.map(String.init) ?? "Terminal command"
-            return firstWord
-        }
-
-        // Truncate long commands but keep enough context
-        if best.count > 80 {
-            return String(best.prefix(77)) + "..."
-        }
-        return best
-    }
-
-    /// "/Users/foo/project/src/Views/MyView.swift" → "MyView.swift"
-    /// or "src/Views/MyView.swift" if short enough
-    private static func shortPath(_ raw: String) -> String {
-        let path = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !path.isEmpty else { return "Unknown file" }
-
-        let components = path.split(separator: "/", omittingEmptySubsequences: true)
-        guard let filename = components.last else { return path }
-
-        // If 3 or fewer components, show as-is
-        if components.count <= 3 {
-            return path
-        }
-
-        // Show last 2 components for context: "Views/MyView.swift"
-        if components.count >= 2 {
-            let parent = components[components.count - 2]
-            return "\(parent)/\(filename)"
-        }
-
-        return String(filename)
-    }
-
-    /// "mcp__pencil__batch_design" → "Design update"
-    /// "mcp__conductor__SomeAction" → "Some Action"
-    private static func friendlyMcpName(_ toolName: String) -> String {
-        // Known MCP tool friendly names
-        let known: [String: String] = [
-            "mcp__pencil__batch_design": "Design update",
-            "mcp__pencil__open_document": "Open document",
-            "mcp__pencil__set_variables": "Set design variables",
-            "mcp__pencil__replace_all_matching_properties": "Replace design properties",
-            "mcp__pencil__export_nodes": "Export design",
-            "mcp__agentation__agentation_reply": "Send reply",
-            "mcp__agentation__agentation_resolve": "Resolve request",
-            "mcp__agentation__agentation_acknowledge": "Acknowledge",
-            "mcp__agentation__agentation_dismiss": "Dismiss",
-        ]
-        if let friendly = known[toolName] { return friendly }
-
-        // Generic: strip mcp__ prefix, replace underscores with spaces, capitalize
-        var name = toolName
-        if name.hasPrefix("mcp__") {
-            // "mcp__foo__bar_baz" → "bar baz"
-            let parts = name.split(separator: "__", omittingEmptySubsequences: true)
-            name = parts.count >= 3 ? String(parts[2...].joined(separator: " ")) :
-                   parts.count >= 2 ? String(parts.last!) : name
-        }
-        return name.replacingOccurrences(of: "_", with: " ").capitalized
     }
 }
 

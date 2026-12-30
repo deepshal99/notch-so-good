@@ -38,7 +38,11 @@ enum Island {
 
     static let primary = Color.white.opacity(0.96)
     static let secondary = Color.white.opacity(0.6)
-    static let tertiary = Color.white.opacity(0.38)
+    /// Still text you need to read (project, time, hints), so it keeps enough
+    /// contrast on the island for small sizes (over 4.5:1).
+    static let tertiary = Color.white.opacity(0.5)
+    /// Marks that only decorate.
+    static let faint = Color.white.opacity(0.34)
 
     // MARK: Type
 

@@ -28,24 +28,17 @@ enum Health {
 
     // MARK: - Checks
 
-    static var claudeConnected: Bool { ourEvents(in: claudeDir + "/settings.json").contains("Stop") }
-    static var codexConnected: Bool { !ourEvents(in: NSHomeDirectory() + "/.codex/hooks.json").isEmpty }
-
-    static var claudeDir: String {
-        ProcessInfo.processInfo.environment["CLAUDE_CONFIG_DIR"].flatMap { $0.isEmpty ? nil : $0 }
-            ?? NSHomeDirectory() + "/.claude"
-    }
+    static var claudeConnected: Bool { ourEvents(in: AgentLink.claude.hooksFile).contains("Stop") }
+    static var codexConnected: Bool { !ourEvents(in: AgentLink.codex.hooksFile).isEmpty }
 
     /// Claude Code is here but our hooks aren't (something rewrote its
-    /// settings), or Codex is here without them.
+    /// settings), or Codex is here without them. An agent that's switched off
+    /// isn't missing anything.
     nonisolated static func hooksMissing() -> Bool {
-        let home = NSHomeDirectory()
-        let claude = ProcessInfo.processInfo.environment["CLAUDE_CONFIG_DIR"].flatMap { $0.isEmpty ? nil : $0 } ?? home + "/.claude"
-        if FileManager.default.fileExists(atPath: claude), !ourEvents(in: claude + "/settings.json").contains("Stop") { return true }
-        let codex = home + "/.codex"
+        let claude = AgentLink.claude, codex = AgentLink.codex
+        if claude.isOn, claude.isHere, !ourEvents(in: claude.hooksFile).contains("Stop") { return true }
         // Codex only once it has a hooks file (versions without hooks never get one).
-        if FileManager.default.fileExists(atPath: codex + "/hooks.json"), ourEvents(in: codex + "/hooks.json").isEmpty { return true }
-        return false
+        return codex.isOn && FileManager.default.fileExists(atPath: codex.hooksFile) && ourEvents(in: codex.hooksFile).isEmpty
     }
 
     nonisolated private static func ourEvents(in file: String) -> Set<String> {
@@ -65,37 +58,39 @@ enum Health {
     }
 
     private static func claudeHooks() -> Check {
-        let events = ourEvents(in: claudeDir + "/settings.json")
-        if events.isEmpty {
-            return Check(id: "claude", title: "Claude Code hooks", detail: "Not installed. Reinstall in General.", level: .warning)
+        hooks(.claude) { events in
+            events.contains("PermissionRequest") ? ("Connected", .good) : ("Connected; update Claude Code to approve from the notch", .warning)
         }
-        let approvals = events.contains("PermissionRequest")
-        return Check(id: "claude", title: "Claude Code hooks",
-                     detail: approvals ? "Installed" : "Installed; update Claude Code for approvals in the notch",
-                     level: approvals ? .good : .warning)
     }
 
     private static func codexHooks() -> Check {
-        let dir = NSHomeDirectory() + "/.codex"
-        guard FileManager.default.fileExists(atPath: dir) else {
-            return Check(id: "codex", title: "Codex hooks", detail: "Codex isn't installed", level: .off)
+        guard AgentLink.codex.isHere else {
+            return Check(id: "codex", title: "Codex", detail: "Not on this Mac", level: .off)
         }
-        let events = ourEvents(in: dir + "/hooks.json")
-        if events.isEmpty {
-            return Check(id: "codex", title: "Codex hooks", detail: "Not installed. Reinstall in General.", level: .warning)
+        return hooks(.codex) { events in
+            (events.contains("PermissionRequest") ? "Connected" : "Connected; update Codex to approve from the notch", .good)
         }
-        return Check(id: "codex", title: "Codex hooks",
-                     detail: events.contains("PermissionRequest") ? "Installed" : "Installed; update Codex for approvals in the notch",
-                     level: .good)
     }
 
     /// Only listed for people who use Gemini CLI.
     private static func geminiHooks() -> Check? {
-        let file = NSHomeDirectory() + "/.gemini/settings.json"
-        guard FileManager.default.fileExists(atPath: file) else { return nil }
-        return ourEvents(in: file).isEmpty
-            ? Check(id: "gemini", title: "Gemini CLI hooks", detail: "Needs Gemini CLI 0.26 or later", level: .off)
-            : Check(id: "gemini", title: "Gemini CLI hooks", detail: "Installed (watching; approve in the terminal)", level: .good)
+        guard FileManager.default.fileExists(atPath: AgentLink.gemini.hooksFile) else { return nil }
+        if AgentLink.gemini.isOn, ourEvents(in: AgentLink.gemini.hooksFile).isEmpty {
+            return Check(id: "gemini", title: "Gemini CLI", detail: "Needs version 0.26 or later", level: .off)
+        }
+        return hooks(.gemini) { _ in ("Connected (watching; approve in the terminal)", .good) }
+    }
+
+    private static func hooks(_ agent: AgentLink, connected: (Set<String>) -> (String, Check.Level)) -> Check {
+        guard agent.isOn else {
+            return Check(id: agent.rawValue, title: agent.name, detail: "Switched off in General", level: .off)
+        }
+        let events = ourEvents(in: agent.hooksFile)
+        guard !events.isEmpty else {
+            return Check(id: agent.rawValue, title: agent.name, detail: "Not connected. Reconnect in General.", level: .warning)
+        }
+        let (detail, level) = connected(events)
+        return Check(id: agent.rawValue, title: agent.name, detail: detail, level: level)
     }
 
     private static func events() -> Check {

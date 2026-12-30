@@ -166,7 +166,10 @@ enum CharacterFraming: Equatable {
         // from each character's own proportions: a tile shows the whole
         // character with a little air, a portrait comes in close.
         case .tile:
-            return CharacterViewport(size: [w, h], center: [w/2, h/2], scale: h/(kind.notchUnits*1.12))
+            // Out cold, Peek dangles lower and off to one side: step back a little so it stays in the tile.
+            let wide = kind == .peek && state == .error
+            let scale = h/(kind.notchUnits*(wide ? 1.26 : 1.12))
+            return CharacterViewport(size: [w, h], center: [w/2 - (wide ? 0.14*scale : 0), h/2], scale: scale)
         case .portrait:
             return CharacterViewport(size: [w, h], center: [w/2, h/2], scale: h/(kind.notchUnits*0.86))
         case .badge:
@@ -184,7 +187,7 @@ enum CharacterFraming: Equatable {
     static func badgeFit(for state: CharacterState) -> (units: Float, shiftX: Float) {
         switch state {
         case .need: return (1.42, 0)
-        case .error: return (1.56, 0.42)
+        case .error: return (1.32, 0.14)
         default: return (1.12, 0)
         }
     }
@@ -284,10 +287,13 @@ final class CharacterMTKView: MTKView, MTKViewDelegate {
     /// Calm states only: anything that needs you has to read in under a second.
     private var calmState: Bool { state == .work || state == .think || state == .done }
 
-    /// Do this trick now (once per request), e.g. a hello wave on the tour.
+    /// Do this trick now (once per request), e.g. a hello wave on the tour. A nod or a shake
+    /// answers the user, so it starts at once even over another trick; the rest wait their turn.
     func perform(_ trick: PeekTrick) {
-        guard kind == .peek, !reduceMotion, puppet.trick == nil else { return }
-        puppet.trick = (trick, now, motion == .calm ? 0.65 : 1)
+        guard kind == .peek, !reduceMotion, puppet.trick == nil || trick.isAcknowledgement else { return }
+        puppet.play(trick, now: now, strength: motion == .calm ? 0.65 : 1, motion: effectiveMotion)
+        if trick.isAcknowledgement { noteActivity() }           // wakes it, and puts off the next trick
+        updateFrameRate()
     }
 
     /// Something happened (an event, a state change): wake up, and no trick right away.
@@ -311,7 +317,7 @@ final class CharacterMTKView: MTKView, MTKViewDelegate {
     #endif
 
     private func pickTrick(at t: Double) -> PeekTrick? {
-        var pool: [PeekTrick] = [.peekaboo, .oneHand, .pullUp, .monkeyBars, .twirl, .slip, .wave, .stretch]
+        var pool = PeekTrick.idlePool
         pool.removeAll { $0 == lastTrick }
         if motion == .calm || t - lastTwirl < 300 { pool.removeAll { $0 == .twirl } }
         return pool.randomElement()

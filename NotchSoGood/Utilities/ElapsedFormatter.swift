@@ -33,6 +33,16 @@ enum ElapsedFormatter {
         return "\(hours)h\(String(format: "%02d", minutes))m"
     }
 
+    /// For anything you glance at rather than time: `now`, `4m`, `1h 8m`, `2d`.
+    /// It changes once a minute at most, so a list of sessions sits still.
+    static func calm(_ seconds: Int) -> String {
+        let minutes = max(0, seconds) / 60
+        if minutes < 1 { return "now" }
+        if minutes < 60 { return "\(minutes)m" }
+        if minutes < 24*60 { return minutes % 60 == 0 ? "\(minutes/60)h" : "\(minutes/60)h \(minutes % 60)m" }
+        return "\(minutes/(24*60))d"
+    }
+
     /// `precise`, but without the trailing "s" for sub-minute values — reads
     /// better in the wider menu bar rows.
     static func clock(_ seconds: Int) -> String {

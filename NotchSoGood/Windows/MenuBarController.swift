@@ -58,7 +58,9 @@ final class MenuBarController: NSObject, NSWindowDelegate {
 
     func open() {
         guard let button = statusItem?.button, let buttonWindow = button.window else { return }
-        let panel = self.panel ?? makePanel()
+        // A new window each time: one hidden since an app went full screen
+        // can't come back over it (see `NotchPanel.renewed`).
+        let panel = makePanel()
         self.panel = panel
 
         // Fresh content each time it opens: current sessions, limits refreshed.

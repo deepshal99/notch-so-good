@@ -19,6 +19,8 @@ check(md("rename my_var_name and read *.swift, *.md"), "rename my_var_name and r
 check(md("2 * 3 * 4 = 24"), "2 * 3 * 4 = 24", "spaced asterisks are math")
 check(md("https://example.com/a/b.html"), "https://example.com/a/b.html", "a plain URL is left alone")
 check(md("Task completed"), "Task completed", "plain text passes through")
+check(PlainText.plan("## Steps\n1. Call `reset()` in **/etc/app/run.sh**"), "Steps\n1. Call reset() in /etc/app/run.sh", "a plan loses its marks and keeps its paths")
+check(PlainText.plan("See [docs](https://x.dev/a)\n```\nrm -rf a*b\n```"), "See [docs](https://x.dev/a)\n```\nrm -rf a*b\n```", "a plan's links and code blocks stay whole")
 
 print(failures == 0 ? "All plain-text checks passed." : "\(failures) plain-text check(s) failed.")
 exit(failures == 0 ? 0 : 1)

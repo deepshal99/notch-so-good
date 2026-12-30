@@ -33,7 +33,7 @@ cask "notch-so-good" do
 
   caveats <<~EOS
     Launch the app once and it installs the Claude Code / Codex CLI hooks for
-    you. To reinstall them later: menu bar icon -> Settings -> Reinstall hooks.
+    you. To connect again later: menu bar icon -> Settings -> Reconnect.
 
     For notifications to land on the display you're working on, and to focus the
     exact terminal window, grant Accessibility access when prompted.

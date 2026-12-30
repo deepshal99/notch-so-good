@@ -25,7 +25,7 @@ struct Uniforms {
     float4 a;           // scale (px per unit), topY, time, squash
     float4 b;           // squash pivot y, eye separation, blink, think
     float4 c;           // glow, rim, dark, aura
-    float4 d;           // eye dot weight
+    float4 d;           // eye dot weight, flat (debug: silhouette white, eyes black, unshaded)
     float4 pos, pivot, rot;          // rot = roll, yaw, pitch
     float4 gazeEye;     // gaze.xy, eye size.xy
     float4 lidFace;     // lid amount + angle, face centre.xy
@@ -96,14 +96,40 @@ static float3 toObj(thread Ctx& c, float3 p) {
 
 // ---------------------------------------------------------------- characters
 // Peek: a soft squircle hanging off the notch edge by two stretchy arms.
+// uP: belly lag, sunk weight, arm radius (left, right), arm bow (left, right), paw pad (left, right)
+//
+// The body is a blob, not a box. Its weight sits low (a little wider at the bottom, narrower
+// at the shoulders), and its belly trails the rest when it moves: a sideways shear that grows
+// toward the bottom. Both are warps of the space the squircle is measured in.
+static float3 peekWarp(thread Ctx& c, float3 q) {
+    float low = 0.8 - q.y;
+    q.x -= uP(0)*low*low*0.59;
+    q.xz *= 1.0 + uP(1)*(q.y - 0.3);
+    return q;
+}
+// An arm is a strand of the same goo: thickest where it flows out of the shoulder, thinnest in
+// the middle, bowed sideways when slack or trailing. a: paw, b: shoulder.
+static float peekArm(float3 p, float3 a, float3 b, float bow, float r) {
+    float3 pa = p - a, ba = b - a;
+    float h = clamp(dot(pa, ba)/max(dot(ba, ba), 1e-5), 0.0, 1.0);
+    float3 d = pa - ba*h; d.x -= bow*4.0*h*(1.0 - h);
+    float g = 1.0 - h;
+    return length(d) - (r + 0.055*h*h*h*h + 0.04*g*g*g);
+}
+// A paw holding the notch spreads into a pad against it; let go, it rounds off.
+static float peekPaw(float3 p, float pad) {
+    return sdEll(p, mix(float3(0.15, 0.13, 0.15), float3(0.235, 0.105, 0.2), pad));
+}
 static float peek(thread Ctx& c, float3 q, float3 p) {
     // Balloon is a touch softer at the corners, as if inflated; still Peek's shape
-    float b = sdRoundBox(q, float3(0.92, 0.80, 0.64), FINISH == 14 ? 0.66 : 0.60);
-    float pl = sdEll(p - uV(c, 0), float3(0.21, 0.12, 0.19));
-    float pr = sdEll(p - uV(c, 1), float3(0.21, 0.12, 0.19));
-    float al = sdCap(p, uV(c, 0), uV(c, 2), 0.085);
-    float ar = sdCap(p, uV(c, 1), uV(c, 3), 0.085);
-    return smin(b, min(min(pl, pr), min(al, ar)), 0.13);
+    float b = sdRoundBox(peekWarp(c, q), float3(0.92, 0.80, 0.64), FINISH == 14 ? 0.66 : 0.60);
+    // Most of the body hangs below its arms. Down there the arms can't be nearer than the gap
+    // up to their lowest point, so that gap stands in for them: same surface, half the work.
+    float clear = min(min(uV(c, 0).y, uV(c, 1).y), min(uV(c, 2).y, uV(c, 3).y)) - 0.27 - p.y;
+    if (clear > 0.4) return min(b, clear);
+    float l = smin(peekPaw(p - uV(c, 0), uP(6)), peekArm(p, uV(c, 0), uV(c, 2), uP(4), uP(2)), 0.06);
+    float r = smin(peekPaw(p - uV(c, 1), uP(7)), peekArm(p, uV(c, 1), uV(c, 3), uP(5), uP(3)), 0.06);
+    return smin(b, min(l, r), 0.13);
 }
 // Tail: the notch is a cat; the tail is a tapered chain.
 static float tail(thread Ctx& c, float3 p) {
@@ -174,7 +200,7 @@ static float map(thread Ctx& c, float3 p) {
     c.mat = 0.0;
     float3 q = toObj(c, p);
     float d;
-    if (KIND == 0) d = peek(c, q, p);
+    if (KIND == 0) return peek(c, q, p)*(0.82/(1.0 + 0.5*abs(uP(0))));   // the shear stretches distances: step shorter the more it bends
     else if (KIND == 1) { d = tail(c, p); c.mat = 1.0; }
     else if (KIND == 2) d = roost(c, q, p);
     else d = bubble(c, q, p);
@@ -194,8 +220,10 @@ static float ao(thread Ctx& c, float3 p, float3 n) {
 static float sdSeg(float2 p, float2 a, float2 b) { float2 pa = p - a, ba = b - a; float h = clamp(dot(pa, ba)/dot(ba, ba), 0.0, 1.0); return length(pa - ba*h); }
 static float eyeShape(thread Ctx& c, float2 d, float side) {
     float w = uEyeSize.x, h = uEyeSize.y;
-    float hb = max(h*(1.0 - uBlink), w*1.05);
-    float dp = sdSeg(d, float2(0.0, -hb + w), float2(0.0, hb - w)) - w;
+    // a blink shuts the eye, whatever its shape, to a short flat line: squashed down, a little wider
+    float shut = 1.0 - 0.86*uBlink;
+    d = float2(d.x/(1.0 + 0.3*uBlink), d.y/shut);
+    float dp = sdSeg(d, float2(0.0, -h + w), float2(0.0, h - w)) - w;
     float2 cc = float2(0.0, -h*0.50); float R = h*0.80;
     float da = abs(length(d - cc) - R) - w*0.72; da = smax(da, (cc.y + R*0.15) - d.y, 0.02);
     float k = h*0.52;
@@ -208,7 +236,7 @@ static float eyeShape(thread Ctx& c, float2 d, float side) {
         float2 nl = float2(-side*sin(uLid.y), cos(uLid.y));
         e = max(e, dot(d - float2(0.0, h - 2.0*h*uLid.x), nl));
     }
-    return e;
+    return e*shut;
 }
 // thinking: the two eyes fold into a three-dot "typing" indicator that pulses in a wave
 static float thinkDots(thread Ctx& c, float2 fc) {
@@ -244,12 +272,25 @@ static float4 bgLayer(thread Ctx& c, float2 xy, float minD) {
 }
 
 // ---------------------------------------------------------------- shading
+// The studio the characters are lit in: a big softbox up and to the left (the key), a tall
+// strip light to the right, a dim overhead, a faint sky and a floor that falls away to black.
+// A softbox is a rectangle of light seen in a reflection: `d` points at it, `size` is its half
+// width and height (as tangents), `soft` blurs its edge (a rougher surface, a softer window).
+static float softbox(float3 r, float3 d, float2 size, float soft) {
+    float3 ax = normalize(cross(float3(0.0, 1.0, 0.0), d)), ay = cross(d, ax);
+    float k = dot(r, d);
+    float2 uv = abs(float2(dot(r, ax), dot(r, ay)))/max(k, 0.05);
+    float2 e = 1.0 - smoothstep(size - soft, size + soft, uv);
+    return e.x*e.y*step(0.0, k);
+}
+constant float3 kKeyLight = float3(-0.5025, 0.7035, 0.5025), kStripLight = float3(0.7999, 0.3000, 0.5199), kTopLight = float3(0.0, 0.9701, 0.2425);
 static float3 envMap(thread Ctx& c, float3 r, float rough) {
-    float s1 = smoothstep(0.80 - rough, 0.975, dot(r, normalize(float3(-0.5, 0.7, 0.5))));
-    float s2 = smoothstep(0.88 - rough, 0.985, dot(r, normalize(float3(0.8, 0.3, 0.52))))*0.5;
-    float st = smoothstep(0.93 - rough*0.8, 0.99, dot(r, normalize(float3(0.0, 1.0, 0.25))))*0.35;
+    float soft = 0.17 + rough*0.9;
+    float s1 = softbox(r, kKeyLight, float2(0.34, 0.24), soft);
+    float s2 = softbox(r, kStripLight, float2(0.09, 0.36), soft)*0.5;
+    float st = softbox(r, kTopLight, float2(0.5, 0.13), soft)*0.35;
     float sky = smoothstep(-0.2, 1.0, r.y)*0.10;
-    float hor = smoothstep(-0.02, 0.04, r.y)*smoothstep(0.5, 0.0, r.y)*0.10;
+    float hor = smoothstep(-0.35, 0.1, r.y)*smoothstep(0.6, 0.0, r.y)*0.08;     // the horizon is a soft glow, never a line
     float3 col = float3(s1*0.95 + s2 + st + sky + hor);
     col += uAccent*uGlow*smoothstep(0.1, 1.0, dot(r, normalize(float3(0.0, -0.75, 0.6))))*0.45;
     return col;
@@ -287,13 +328,15 @@ static float4 shade(thread Ctx& c, float2 xy) {
     map(c, p); float mat = c.mat;
     float3 n = nrm(c, p);
     float3 q = toObj(c, p), nO = rotV(c, n);
+    if (KIND == 0) q = peekWarp(c, q);                           // the face rides the soft body
     float3 L = normalize(float3(-0.55, 0.8, 0.65));
     float ndl = dot(n, L), dif = max(ndl, 0.0), wrap = max((ndl + 0.6)/1.6, 0.0);
     float ndv = max(dot(n, V), 0.0), f1 = 1.0 - ndv, fres = f1*f1*f1, fres5 = fres*f1*f1;
     if (ndv < 0.45) c.edge = 0.0;                                // the bright rim, a pixel or two wide
     float3 R = reflect(rd, n), H = normalize(L + V);
     float nh = max(dot(n, H), 0.0);
-    float occ = KIND <= 2 ? ao(c, p, n) : 1.0;
+    // (black glass and neon show no occlusion: their bodies are near black to begin with)
+    float occ = (KIND <= 2 && !(KIND == 0 && (FINISH == 0 || FINISH == 11))) ? ao(c, p, n) : 1.0;
     float3 base = uBase*(1.0 - 0.6*uDark);
     float3 col;
     if (FINISH == 0) {          // obsidian: black glass, with a cool edge light so it reads on a black notch
@@ -301,12 +344,15 @@ static float4 shade(thread Ctx& c, float2 xy) {
         // brighter and its reflections take a whisper of the hue. Black stays exactly black glass.
         float hi = max(base.r, max(base.g, base.b)), sat = smoothstep(0.004, 0.03, hi - min(base.r, min(base.g, base.b)));
         float3 tint = mix3(float3(1.0), base/max(hi, 1e-3), 0.5*sat);
-        col = base*(0.2 + 0.8*dif)*mix(1.0, 1.6, sat) + envMap(c, R, 0.0)*(mix(0.1, 1.0, fres) + 0.26)*tint + pow(nh, 160.0)*1.0;
+        // The studio is close by, not at infinity: the reflection shifts with where on the body
+        // the ray lands, so the flat front carries a slow gradient (lighter above) and reads as a volume.
+        float3 Rl = normalize(R + (p - uPos)*0.45);
+        col = base*(0.2 + 0.8*dif)*mix(1.0, 1.6, sat) + envMap(c, Rl, 0.0)*(mix(0.1, 1.0, fres) + 0.26)*tint + pow(nh, 160.0)*1.0;
     } else if (FINISH == 1) {   // soft-touch rubber
         col = base*(0.16 + 0.95*wrap)*occ + float3(pow(nh, 10.0)*0.10) + envMap(c, R, 0.35)*fres*0.25;
     } else if (FINISH == 2) {   // porcelain
-        col = base*(0.22 + 0.80*wrap)*occ + envMap(c, R, 0.0)*(0.04 + 0.6*fres5)*0.9 + pow(nh, 200.0)*0.8;
-        col += float3(0.05, 0.03, 0.02)*pow(1.0 - dif, 2.0);
+        col = base*(0.22 + 0.80*wrap)*occ + envMap(c, R, 0.0)*(0.07 + 0.6*fres5)*0.9 + pow(nh, 200.0)*0.8;
+        col += (float3(0.05, 0.03, 0.02) + base*base*0.06)*pow(1.0 - dif, 2.0);
     } else if (FINISH == 3) {   // matte clay
         float grain = fract(sin(dot(floor(q.xy*140.0), float2(12.9898, 78.233)))*43758.5)*0.05;
         col = base*(0.14 + 0.95*wrap)*occ*(0.97 + grain) + base*float3(0.25, 0.08, 0.04)*pow(1.0 - ndv, 2.0)*0.6 + float3(pow(nh, 8.0)*0.04);
@@ -349,12 +395,10 @@ static float4 shade(thread Ctx& c, float2 xy) {
         // (gold, rose, white gold) colours its own reflections; grazing angles go warm white.
         float3 Rl = normalize(R + (p - uPos)*0.8);
         float y = Rl.y;
-        float3 e = float3(0.34) + float3(0.5)*smoothstep(-0.25, 0.9, y);
-        e += float3(0.28)*exp(-pow((y + 0.28)*6.0, 2.0));
-        e += float3(0.12)*smoothstep(-0.2, -0.9, y);
-        float g1 = smoothstep(0.82, 0.97, dot(Rl, normalize(float3(-0.5, 0.7, 0.5))));
-        float g2 = smoothstep(0.88, 0.985, dot(Rl, normalize(float3(0.8, 0.3, 0.52))));
-        e += float3(1.0)*g1 + float3(0.5)*g2;
+        float3 e = float3(mix(0.33, 0.86, smoothstep(-0.6, 0.8, y)));           // floor to sky in one sweep
+        e += float3(0.16)*exp(-pow((y + 0.12)*3.0, 2.0));                        // the horizon, a broad soft glow
+        e += float3(0.17)*smoothstep(-0.5, -1.0, y);                             // light off the floor, under the chin
+        e += float3(1.0)*softbox(Rl, kKeyLight, float2(0.36, 0.26), 0.2) + float3(0.5)*softbox(Rl, kStripLight, float2(0.1, 0.4), 0.14);
         float3 metal = base*mix3(base, float3(1.0), 0.25);
         col = e*mix3(metal, mix3(base, float3(1.0, 0.97, 0.9), 0.5), fres*0.8) + pow(nh, 240.0)*float3(1.0, 0.97, 0.9)*1.3;
         col *= mix(0.86, 1.0, occ);
@@ -389,7 +433,8 @@ static float4 shade(thread Ctx& c, float2 xy) {
         float broad = pow(max(dot(n, normalize(float3(-0.35, 0.75, 0.55))), 0.0), 6.0);
         float3 soft = mix3(base, float3(1.0), 0.55)*broad*0.4;
         float3 lift = mix3(base, float3(1.0), 0.35)*pow(f1, 2.6)*0.18;
-        col = bodyc + soft + lift + float3(1.0)*pow(nh, 60.0)*0.1;
+        float window = softbox(R, kKeyLight, float2(0.3, 0.2), 0.34);          // the key light's window, blurred by the skin
+        col = bodyc + soft + lift + mix3(base, float3(1.0), 0.75)*window*0.2 + float3(1.0)*pow(nh, 60.0)*0.1;
     } else {                    // frosted: milky glass with a soft inner glow
         col = base*(0.16 + 0.42*wrap)*occ + envMap(c, R, 0.45)*(0.12 + 0.55*fres)
             + uAccent*uGlow*pow(ndv, 2.0)*0.22 + float3(pow(nh, 30.0)*0.12);
@@ -449,6 +494,7 @@ static float4 shade(thread Ctx& c, float2 xy) {
     if (FINISH != 5) col += uAccent*pow(max(dot(n, normalize(float3(0.0, -0.7, 0.7))), 0.0), 2.5)*rimK*0.18;
     if (KIND == 3) alpha = clamp(max(alpha, dot(col, float3(0.38))), 0.0, 1.0);
     if (FINISH == 4) col += uAccent*uGlow*pow(ndv, 1.6)*0.25;
+    float flatEye = 0.0;
     // painted-on eyes (Roost hangs upside down, so its face is flipped)
     if ((mat < 0.5 || (KIND == 3 && mat > 2.5 && mat < 3.5)) && KIND != 1) {
         float fr = smoothstep(0.12, 0.42, nO.z)*step(0.0, q.z);
@@ -456,6 +502,7 @@ static float4 shade(thread Ctx& c, float2 xy) {
         if (KIND == 2) fc = -fc;
         float e = eyes(c, fc), aa = pix*0.7;
         float eye = smoothstep(aa, -aa, e)*fr, halo = smoothstep(0.09, 0.0, e)*fr;
+        flatEye = eye;
         float3 ec = uEyeCol;
         float bright = step(0.5, dot(ec, float3(0.33)));
         ec *= 1.0 + uGlow*0.25*bright;
@@ -463,8 +510,10 @@ static float4 shade(thread Ctx& c, float2 xy) {
         alpha = max(alpha, eye);
         col += mix3(ec, uAccent, 0.4)*halo*0.08*uGlow*(1.0 - eye)*bright;
     }
+    // flat (offscreen film tools only): the silhouette's coverage, eyes cut out
+    if (U.d.y > 0.5) return float4(float3(1.0 - flatEye)*cov, cov);
     // contact shadow where the body slides out from under the notch
-    col *= mix(0.25, 1.0, smoothstep(0.0, 0.35, uTopY - p.y));
+    col *= mix(0.3, 1.0, smoothstep(0.0, 0.26, uTopY - p.y));
     col = pow(max(col, float3(0.0)), float3(0.94));
     float a = cov*alpha;
     return float4(col*cov, a) + bgl*(1.0 - a);
